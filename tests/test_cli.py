@@ -149,8 +149,13 @@ def test_sweep_subcommand_csv(tmp_path: Path) -> None:
 def test_auth_status_and_session_revoke(tmp_path: Path) -> None:
     db = tmp_path / "ops.db"
     assert run_cli("init-db", "--db", str(db)).returncode == 0
+    from datetime import datetime, timedelta
+
     from seatlab.store import Store
 
+    # ``auth-status`` compares against the real clock, so the fixtures must be
+    # derived from "now" instead of being pinned to a fixed calendar date.
+    now = datetime.now().replace(microsecond=0)
     store = Store(str(db))
     for i in (1, 2):
         store.create_session(
@@ -159,8 +164,8 @@ def test_auth_status_and_session_revoke(tmp_path: Path) -> None:
                 "student_id": "20241001",
                 "role": "student",
                 "csrf": f"csrf-{i}",
-                "created_at": f"2026-11-21T1{i}:00:00",
-                "expires_at": "2026-11-22T10:00:00",
+                "created_at": (now - timedelta(minutes=i)).isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
             }
         )
     store.close()

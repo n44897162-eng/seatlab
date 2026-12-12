@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -114,6 +115,9 @@ def test_cas_login_callback_and_csrf(tmp_path):
         admin_key="admin-secret",
         auth_config=cas_config(),
         auth_client=cas_client(),
+        # Reserving below needs the venue to be open; pin the clock so the
+        # test does not depend on the wall-clock time it happens to run at.
+        now=lambda: datetime(2026, 11, 21, 9, 0, 0),
     )
     tc = TestClient(app, follow_redirects=False)
     state = start_cas_login(tc)
