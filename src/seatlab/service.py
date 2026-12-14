@@ -74,7 +74,6 @@ def _opening_time(day: datetime, venue: dict[str, Any]) -> datetime:
     return _at_minute(day, int(venue["open_minute"]))
 
 
-
 def _split_capacity(cap: int, zones: list[dict[str, Any]]) -> list[int]:
     """Largest-remainder split so zone counts always add up to ``cap``."""
     shares = [float(z.get("share", 0)) for z in zones]
@@ -212,7 +211,9 @@ class OpsService:
                     continue  # another worker expired it first
                 self._free(res["seat_id"], res["id"])
                 if _is_open(due, venue):
-                    self._violate(res["student_id"], res["id"], "no_show", due, "check-in window missed")
+                    self._violate(
+                        res["student_id"], res["id"], "no_show", due, "check-in window missed"
+                    )
             elif res["status"] == "away":
                 due = _parse(res["away_until"])
                 if not self.store.claim_reservation(
@@ -245,10 +246,14 @@ class OpsService:
         active = self.store.active_reservations_all(limit=10_000)
         if not active:
             return 0
-        close_at = now if force else (
-            _closing_time(now, venue)
-            if now.hour * 60 + now.minute >= int(venue["close_minute"])
-            else _closing_time(now - timedelta(days=1), venue)
+        close_at = (
+            now
+            if force
+            else (
+                _closing_time(now, venue)
+                if now.hour * 60 + now.minute >= int(venue["close_minute"])
+                else _closing_time(now - timedelta(days=1), venue)
+            )
         )
         closed = 0
         for res in active:
@@ -272,7 +277,6 @@ class OpsService:
     def _free(self, seat_id: int, reservation_id: int | None = None) -> None:
         """Release a seat, but only if it is still held by the closing reservation."""
         self.store.free_seat(int(seat_id), reservation_id)
-
 
     def _violate(
         self, student_id: str, res_id: int | None, kind: str, now: datetime, note: str

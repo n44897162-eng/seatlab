@@ -236,13 +236,7 @@ def test_expired_sessions_are_not_counted_as_active():
         "csrf": "c",
         "created_at": "2026-11-21T08:00:00",
     }
-    store.create_session(
-        {**base, "token_hash": "a" * 64, "expires_at": "2026-11-21T08:30:00"}
-    )
-    store.create_session(
-        {**base, "token_hash": "b" * 64, "expires_at": "2026-11-21T10:00:00"}
-    )
-    rows = store.sessions(
-        active_only=True, limit=10, now_iso="2026-11-21T09:00:00"
-    )
+    store.create_session({**base, "token_hash": "a" * 64, "expires_at": "2026-11-21T08:30:00"})
+    store.create_session({**base, "token_hash": "b" * 64, "expires_at": "2026-11-21T10:00:00"})
+    rows = store.sessions(active_only=True, limit=10, now_iso="2026-11-21T09:00:00")
     assert [row["token_hash"] for row in rows] == ["b" * 64]

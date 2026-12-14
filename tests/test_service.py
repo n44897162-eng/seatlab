@@ -193,16 +193,25 @@ def test_zone_change_is_blocked_while_reservations_are_active(
         service.update_venue({"zones": [{"key": "A", "name": "Only", "share": 1.0}]})
     assert err.value.status == 409
     service.release(service.store.active_reservations("C4")[0]["id"], "C4")
-    assert service.update_venue(
-        {"zones": [{"key": "A", "name": "Only", "share": 1.0}]}
-    )["zone_counts"]["A"] == 500
+    assert (
+        service.update_venue({"zones": [{"key": "A", "name": "Only", "share": 1.0}]})[
+            "zone_counts"
+        ]["A"]
+        == 500
+    )
 
 
 def test_import_layout_is_blocked_while_reservations_are_active(service: OpsService) -> None:
     service.reserve("C5", zone="A")
     with pytest.raises(OpsError) as err:
         service.import_config(
-            {"venue": {"name": "新馆", "cap": 120, "zones": [{"key": "A", "name": "Only", "share": 1.0}]}}
+            {
+                "venue": {
+                    "name": "新馆",
+                    "cap": 120,
+                    "zones": [{"key": "A", "name": "Only", "share": 1.0}],
+                }
+            }
         )
     assert err.value.status == 409
 

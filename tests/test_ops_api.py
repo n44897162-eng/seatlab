@@ -210,19 +210,18 @@ def test_admin_can_list_and_force_release_active_reservations(client: TestClient
     created = client.post(
         "/api/v1/app/reservations", headers=APP, json={"zone": "A", "minutes": 120}
     ).json()
-    listing = client.get(
-        "/api/v1/admin/reservations?active=true&limit=50", headers=ADMIN
-    ).json()["reservations"]
+    listing = client.get("/api/v1/admin/reservations?active=true&limit=50", headers=ADMIN).json()[
+        "reservations"
+    ]
     assert len(listing) == 1
     assert listing[0]["id"] == created["id"]
     assert listing[0]["seat_label"].startswith("A-")
-    released = client.post(
-        f"/api/v1/admin/reservations/{created['id']}/release", headers=ADMIN
-    )
+    released = client.post(f"/api/v1/admin/reservations/{created['id']}/release", headers=ADMIN)
     assert released.status_code == 200
-    assert client.get("/api/v1/admin/reservations?active=true", headers=ADMIN).json()[
-        "reservations"
-    ] == []
+    assert (
+        client.get("/api/v1/admin/reservations?active=true", headers=ADMIN).json()["reservations"]
+        == []
+    )
 
 
 def test_admin_close_requires_confirmation_and_releases_everything(client: TestClient) -> None:
