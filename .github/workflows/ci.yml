@@ -69,8 +69,10 @@ jobs:
           /tmp/clean/bin/seatlab --version
           /tmp/clean/bin/seatlab simulate --days 2 --cap 120 --policy fcfs > /tmp/out.json
           /tmp/clean/bin/python -c "import json;print(json.load(open('/tmp/out.json'))['served_rate'])"
-          /tmp/clean/bin/python -c "import seatlab,importlib.resources as r; \
-            p=importlib.resources.files('seatlab')/'static'/'index.html';print(p.is_file())"
+          # \`import importlib.resources as r\` binds the name r; referring to
+          # importlib afterwards is a NameError, which is how this step has been
+          # failing since the first commit.
+          /tmp/clean/bin/python -c "import importlib.resources as r; p=r.files('seatlab')/'static'/'index.html';print(p.is_file())"
 
       - uses: actions/upload-artifact@v4
         with:
