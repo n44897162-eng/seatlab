@@ -56,11 +56,13 @@ section{padding:64px 0;border-bottom:1px solid var(--rule)}
 
 /* ---------- lab ---------- */
 .lab{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:26px}
-.panel{background:var(--paper2);border:1px solid var(--rule);padding:18px}
-.panel-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px}
+/* 网格子项默认 min-width:auto，会被画布/图表的最小内容宽度撑破手机视口 */
+.lab>*{min-width:0}
+.panel{background:var(--paper2);border:1px solid var(--rule);padding:18px;min-width:0}
+.panel-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap}
 .clock{font-family:ui-monospace,monospace;font-size:19px;letter-spacing:.04em}
 .pill{font-size:11px;padding:3px 9px;border:1px solid var(--rule2);color:var(--muted);border-radius:999px}
-canvas.seatcv{display:block;margin:0 auto}
+canvas.seatcv{display:block;margin:0 auto;max-width:100%;height:auto}
 grid3,.grid3{display:grid}
 .grid3{grid-template-columns:repeat(3,1fr);gap:18px}
 .kv{display:flex;justify-content:space-between;align-items:baseline;padding:8px 0;border-top:1px solid var(--rule);font-size:12.5px}
@@ -99,7 +101,7 @@ input[type=range]::-moz-range-thumb{width:11px;height:11px;border-radius:50%;bac
 .tip{font-size:11.5px;color:var(--muted);line-height:1.6;margin-top:12px;border-left:2px solid var(--rule2);padding-left:10px}
 
 /* ---------- tables ---------- */
-.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl{width:100%;border-collapse:collapse;font-size:13px;white-space:normal}
 .tbl th{text-align:left;font-weight:500;font-size:11px;letter-spacing:.08em;color:var(--muted);
   padding:8px 8px;border-bottom:1px solid var(--rule2);white-space:nowrap}
 .tbl td{padding:10px 8px;border-bottom:1px solid var(--rule);vertical-align:middle}
@@ -126,6 +128,16 @@ footer .src{column-count:2;column-gap:36px;line-height:1.9}
   h1{font-size:44px}
   .wrap{padding:0 18px}
   footer .src{column-count:1}
+}
+/* 手机：面板内边距收紧；表格在渲染后由 JS 压缩字号（8 列放不进 320px） */
+@media(max-width:520px){
+  .wrap{padding:0 14px}
+  /* 1.25fr/.75fr 在手机上是 1fr，但轨道最小尺寸仍是内容宽，需要显式 minmax(0,1fr) */
+  .lab,.grid2,.grid2.rev{grid-template-columns:minmax(0,1fr)}
+  .panel{padding:12px}
+  .seatwrap{padding:8px}
+  .sec-head{gap:12px}
+  h1{font-size:38px}
 }
 </style>
 </head>
@@ -212,7 +224,7 @@ footer .src{column-count:2;column-gap:36px;line-height:1.9}
       <div class="tip">“占座税”＝空占座位小时 × 2.6 元/小时（学生对一小时座位的支付意愿中位数）。它不是罚款，而是被白白消耗掉的时间价值。</div>
     </div>
   </div>
-  <div class="caption">仿真与第 03–07 节使用同一套参数与事件规则，此处仅为便于观察的实时版本；因随机数实现不同，单日数值会有小幅差异。拖动“占座倾向”到 0，你会看到失败率迅速下降——这就是占座的外部性。</div>
+  <div class="caption">仿真与第 03–07 节使用同一套参数与事件规则，此处是浏览器内核的<b>单日</b>教学演示（固定种子）；上方表格与全文数字是 Python 内核的 <b>40 天均值</b>，两者口径不同，不应逐项对照。拖动“占座倾向”到 0，你会看到失败率迅速下降——这就是占座的外部性。</div>
 </div></section>
 
 <!-- ================= 02 账本 ================= -->
@@ -256,7 +268,7 @@ footer .src{column-count:2;column-gap:36px;line-height:1.9}
     </div>
   </div>
 
-  <div style="display:flex;gap:8px;margin-bottom:16px" id="scenSeg">
+  <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap" id="scenSeg">
     <button class="tbtn" data-s="0">平时</button>
     <button class="tbtn on" data-s="1">期末周</button>
   </div>
@@ -515,7 +527,7 @@ footer .src{column-count:2;column-gap:36px;line-height:1.9}
       </div>
 
       <div class="smallcaps" style="margin-top:26px;margin-bottom:10px">校验：与 Erlang-C 闭式解对照</div>
-      <table class="tbl" id="valTable"></table>
+      <div style="overflow-x:auto"><table class="tbl" id="valTable"></table></div>
       <div class="caption">独立实现的 M/M/c 事件仿真 vs Erlang-C。ρ=0.5 时误差 0.5%；ρ→0.9 时误差增大，属重尾抽样的固有困难，趋势一致。</div>
     </div>
 
@@ -535,7 +547,7 @@ footer .src{column-count:2;column-gap:36px;line-height:1.9}
 
   <div style="margin-top:34px">
     <div class="smallcaps" style="margin-bottom:10px">关键参数与来源</div>
-    <table class="tbl" id="paramTable"></table>
+    <div style="overflow-x:auto"><table class="tbl" id="paramTable"></table></div>
   </div>
 </div></section>
 
@@ -575,7 +587,7 @@ function sv(tag,attrs={},parent){const e=document.createElementNS(NS,tag);
 /* ============ 02 利用率图 ============ */
 function lineChart(mount, series, opt={}){
   const w=560,h=256,pad={l:38,r:14,t:38,b:34};
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},mount);
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%',style:'max-width:100%;min-width:0;height:auto;display:block'},mount);
   const yMax=opt.yMax||1, xN=series[0].y.length;
   const X=i=>pad.l+(i/(xN-1))*(w-pad.l-pad.r);
   const Y=v=>h-pad.b-(v/yMax)*(h-pad.t-pad.b);
@@ -665,12 +677,17 @@ function renderPolicy(){
       <td>${verdict}</td></tr>`;
   }).join('');
   $('#policyTable').innerHTML=head+body;
+  /* 8 列在 320px 上放不下：按视口压到 9.5px 字号 + 极小内边距，保证整页无横向滚动 */
+  const narrow=window.innerWidth<=520;
+  $('#policyTable').style.fontSize=narrow?'9.5px':'';
+  $('#policyTable').querySelectorAll('th,td').forEach(function(c){c.style.padding=narrow?'5px 3px':'';c.style.letterSpacing='0';});
   const base=rows[0], sm=rows.find(r=>r.key==='smart'), res=rows.find(r=>r.key==='res');
   $('#policyNote').innerHTML = scenIdx===1
     ? `期末周：现状只能让 <b>${pct(base.served_rate)}</b> 的到馆者坐下；智能释放把这一比例提到 ${pct(sm.served_rate)}，并把福利提高 ${((sm.welfare_day/base.welfare_day-1)*100).toFixed(1)}%，清座次数 ${num(sm.displaced)} 次（无条件 30 分钟方案为 ${num(rows.find(r=>r.key==='t30').displaced)} 次）。全预约的 ${num(res.booked_h)} 座位·时/日预约空置，是它落后于现状的直接原因。`
     : `平时：没有任何一条规则能改善福利——因为不存在拥挤。三十分钟清座让 ${num(rows.find(r=>r.key==='t30').displaced)} 人被迫换座，福利下降 ${((1-rows.find(r=>r.key==='t30').welfare_day/base.welfare_day)*100).toFixed(1)}%。这正是“一刀切治理”的隐性成本。`;
 }
 renderPolicy();
+window.addEventListener('resize',function(){renderPolicy();});
 document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('click',()=>{
   document.querySelectorAll('#scenSeg button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on'); scenIdx=+b.dataset.s; renderPolicy();
@@ -681,7 +698,8 @@ document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('clic
   const r=DATA.scenarios[1].rows[0];
   const labels=['8–10','10–12','12–14','14–16','16–18','18–20','20–22'];
   const w=560,h=300,pad={l:44,r:20,t:26,b:64};
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},$('#chartFail'));
+  const _box=$('#chartFail'); _box.style.overflowX='auto'; _box.style.maxWidth='100%'; _box.style.minWidth='0';
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},_box);
   const n=labels.length, maxF=0.4;
   const bw=(w-pad.l-pad.r)/n;
   const Y=v=>h-pad.b-(v/maxF)*(h-pad.t-pad.b);
@@ -707,7 +725,8 @@ document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('clic
   const H=DATA.heatmap, hs=H.hoard, ds=H.demand;
   const cw=78, chh=46, pad={l:96,t:56,r:18,b:68};
   const w=pad.l+ds.length*cw+pad.r, h=pad.t+hs.length*chh+pad.b;
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},$('#chartHeat'));
+  const _box=$('#chartHeat'); _box.style.overflowX='auto'; _box.style.maxWidth='100%'; _box.style.minWidth='0';
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},_box);
   const min=0.0, max=0.28;
   const col=v=>{ const t=clamp((v-min)/(max-min),0,1);
     // paper -> amber -> red
@@ -745,7 +764,8 @@ document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('clic
 (function(){
   const P=DATA.pricing;
   const w=560,h=300,pad={l:48,r:24,t:36,b:46};
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},$('#chartPrice'));
+  const _box=$('#chartPrice'); _box.style.overflowX='auto'; _box.style.maxWidth='100%'; _box.style.minWidth='0';
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},_box);
   const xmax=5.2, ymin=11000, ymax=18000;
   const X=p=>pad.l+(p/xmax)*(w-pad.l-pad.r);
   const Y=v=>h-pad.b-((v-ymin)/(ymax-ymin))*(h-pad.t-pad.b);
@@ -771,7 +791,8 @@ document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('clic
   const S=DATA.price_sensitivity;
   const alts=[0.2,0.45,0.7], cols=['#9A8F7B','#C08A2E','#B4452C'];
   const w=560,h=210,pad={l:46,r:16,t:18,b:36};
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},$('#chartSens'));
+  const _box=$('#chartSens'); _box.style.overflowX='auto'; _box.style.maxWidth='100%'; _box.style.minWidth='0';
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},_box);
   const prices=[0,1,1.5,2], ymin=15000, ymax=18000;
   const X=p=>pad.l+(p/2.06)*(w-pad.l-pad.r), Y=v=>h-pad.b-((v-ymin)/(ymax-ymin))*(h-pad.t-pad.b);
   for(let g=0;g<=3;g++){const v=ymin+(ymax-ymin)*g/3;
@@ -792,7 +813,8 @@ document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('clic
 (function(){
   const C=DATA.capacity, caps=C.caps.filter(c=>c>=420&&c<=580);
   const w=560,h=290,pad={l:52,r:16,t:40,b:44};
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},$('#chartCap'));
+  const _box=$('#chartCap'); _box.style.overflowX='auto'; _box.style.maxWidth='100%'; _box.style.minWidth='0';
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},_box);
   const ymin=12500, ymax=18500;
   const X=c=>pad.l+((c-caps[0])/(caps[caps.length-1]-caps[0]))*(w-pad.l-pad.r);
   const Y=v=>h-pad.b-((v-ymin)/(ymax-ymin))*(h-pad.t-pad.b);
@@ -840,7 +862,8 @@ document.querySelectorAll('#scenSeg button').forEach(b=>b.addEventListener('clic
 (function(){
   const G=DATA.optimizer, Ts=[10,15,20,25,30,40,50,60], trs=[0.75,0.85,0.90,0.95,1.00];
   const w=560,h=300,pad={l:64,r:74,t:24,b:48};
-  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},$('#optChart'));
+  const _box=$('#optChart'); _box.style.overflowX='auto'; _box.style.maxWidth='100%'; _box.style.minWidth='0';
+  const svg=sv('svg',{viewBox:`0 0 ${w} ${h}`,width:'100%'},_box);
   const wmin=Math.min(...G.map(g=>g.welfare)), wmax=Math.max(...G.map(g=>g.welfare));
   const smin=Math.min(...G.map(g=>g.served)), smax=Math.max(...G.map(g=>g.served));
   const X=s=>pad.l+(s-smin)/(smax-smin)*(w-pad.l-pad.r);
@@ -1130,9 +1153,10 @@ const LAB=(function(){
   };
 
   function resize(){
-    const box=cv.parentElement.clientWidth-24;
+    /* 画布要随容器缩，而不是撑出容器：手机上 25 列最多只能排到 7~10px/格 */
+    const box=Math.max(0,cv.parentElement.clientWidth-28);
     const cols=25, rows=Math.ceil(S.cap/cols);
-    const size=Math.max(14, Math.min(Math.floor(box/cols), Math.floor(690/rows), 36));
+    const size=Math.max(7, Math.min(Math.floor(box/cols), Math.floor(690/rows), 36));
     const dpr=Math.min(2, window.devicePixelRatio||1);
     cv.width=cols*size*dpr; cv.height=rows*size*dpr;
     cv.style.width=cols*size+'px'; cv.style.height=rows*size+'px';

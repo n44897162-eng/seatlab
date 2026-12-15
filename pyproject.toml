@@ -49,7 +49,7 @@ postgres = [
 dev = [
   "pytest>=8",
   "httpx>=0.27",
-  "ruff>=0.6",
+  "ruff>=0.17,<0.18",
   "build>=1.2",
   "pre-commit>=3.7",
 ]
