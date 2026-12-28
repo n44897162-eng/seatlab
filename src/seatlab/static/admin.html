@@ -276,7 +276,7 @@ function renderKpis(d){
     [`${(t.checkin_rate*100).toFixed(0)}%`,`签到率`, cls(t.checkin_rate,0.7)=== "warn" ? "warn":"ok"],
     [`${t.violations}`,`今日违规`, t.violations?"warn":"ok"],
     [`${t.open_complaints}`,`待处理举报`, t.open_complaints?"mid":"ok"],
-    [`${p.delta_pct>=0?"+":""}${p.delta_pct}%`,`机制 vs 现状`, p.delta_pct>=0?"ok":"warn"],
+    [p.delta_pct===null||p.delta_pct===undefined?"—":`${p.delta_pct>=0?"+":""}${p.delta_pct}%`,`机制 vs 现状`, p.delta_pct===null||p.delta_pct===undefined?"ok":(p.delta_pct>=0?"ok":"warn")],
   ].map(([v,l,c])=>`<div class="kpi"><b class="${c}">${v}</b><span>${l}</span></div>`).join("");
   $("live-tag").textContent = live.open ? "开馆中" : "已闭馆";
   $("live-tag").className = "tag " + (live.open?"":"red");

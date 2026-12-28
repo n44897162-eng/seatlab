@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -100,14 +101,21 @@ def test_capacity_change_is_blocked_while_seats_are_in_use(service: OpsService) 
     assert service.update_venue({"cap": 400})["cap"] == 400
 
 
-def test_report_flags_a_holder_who_never_checked_in(service: OpsService) -> None:
+def test_report_queues_complaint_without_auto_penalty(service: OpsService, clock: Clock) -> None:
     res = service.reserve("S7", zone="C")
     out = service.report("S8", int(res["seat_id"]), "只有书，没人")
     assert out["status"] == "open"
-    assert out["holder_flagged"] == "S7"
-    assert service.store.reservation(res["id"])["status"] == "expired"
-    assert service.student_state("S7")["points"] == 2
+    assert out["holder_flagged"] is None
+    assert service.store.reservation(res["id"])["status"] == "reserved"
+    assert service.student_state("S7")["points"] == 0
     assert service.complaints(status="open")
+    with pytest.raises(OpsError) as err:
+        service.report("S7", int(res["seat_id"]), "我自己")
+    assert err.value.status == 422
+    clock.advance(16)
+    service.seats()
+    assert service.store.reservation(res["id"])["status"] == "expired"
+    assert service.student_state("S7")["points"] == 1
 
 
 def test_waitlist_position_when_a_zone_is_full(service: OpsService) -> None:
@@ -193,16 +201,25 @@ def test_zone_change_is_blocked_while_reservations_are_active(
         service.update_venue({"zones": [{"key": "A", "name": "Only", "share": 1.0}]})
     assert err.value.status == 409
     service.release(service.store.active_reservations("C4")[0]["id"], "C4")
-    assert service.update_venue(
-        {"zones": [{"key": "A", "name": "Only", "share": 1.0}]}
-    )["zone_counts"]["A"] == 500
+    assert (
+        service.update_venue({"zones": [{"key": "A", "name": "Only", "share": 1.0}]})[
+            "zone_counts"
+        ]["A"]
+        == 500
+    )
 
 
 def test_import_layout_is_blocked_while_reservations_are_active(service: OpsService) -> None:
     service.reserve("C5", zone="A")
     with pytest.raises(OpsError) as err:
         service.import_config(
-            {"venue": {"name": "新馆", "cap": 120, "zones": [{"key": "A", "name": "Only", "share": 1.0}]}}
+            {
+                "venue": {
+                    "name": "新馆",
+                    "cap": 120,
+                    "zones": [{"key": "A", "name": "Only", "share": 1.0}],
+                }
+            }
         )
     assert err.value.status == 409
 
@@ -239,3 +256,223 @@ def test_waitlist_details_are_returned_for_each_zone(service: OpsService, clock:
     assert state["waitlist_position"] == 1
     service.store.leave_waitlist("Q-late", "A")
     assert service.student_state("Q-late")["waiting"] == []
+
+
+def test_away_is_clamped_to_session_end_and_back_rejected(
+    service: OpsService, clock: Clock
+) -> None:
+    res = service.reserve("A1", zone="A", minutes=60)
+    service.checkin(res["id"], "A1", res["code"])
+    clock.advance(50)
+    away = service.away(res["id"], "A1", 30)
+    assert away["away_until"] == "2026-11-21T09:30:00"
+    clock.advance(11)
+    service.seats()
+    stored = service.store.reservation(res["id"])
+    assert stored["status"] == "released"
+    assert stored["reason"] == "session_end"
+    assert service.student_state("A1")["points"] == 0
+    with pytest.raises(OpsError) as err:
+        service.back(res["id"], "A1")
+    assert err.value.status == 410
+
+
+def test_away_is_clamped_to_closing_time(service: OpsService, clock: Clock) -> None:
+    clock.at = clock.at.replace(hour=21, minute=30)
+    res = service.reserve("A2", zone="A", minutes=30)
+    service.checkin(res["id"], "A2", res["code"])
+    away = service.away(res["id"], "A2", 30)
+    assert away["away_until"] == "2026-11-21T22:00:00"
+
+
+@pytest.mark.parametrize(
+    "patch_fields",
+    [
+        {"reservation_grace_min": -5},
+        {"reservation_grace_min": 0},
+        {"away_limit_min": 0},
+        {"credit_threshold": 0},
+        {"credit_block_days": -1},
+        {"demand_scale": 0},
+        {"demand_scale": 4},
+        {"mean_present_h": 0},
+        {"seed": -1},
+        {"name": ""},
+        {"zones": "not-a-list"},
+        {"zones": [{"key": "A", "name": "Only", "share": 0}]},
+        {"policy_overrides": None},
+        {"policy_overrides": {"bogus": 1}},
+        {"bogus": 1},
+    ],
+)
+def test_import_config_rejects_invalid_venue_fields(
+    service: OpsService, patch_fields: dict
+) -> None:
+    with pytest.raises(OpsError) as err:
+        service.import_config({"venue": patch_fields})
+    assert err.value.status == 422
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"bogus": 1},
+        {"release": "abc"},
+        {"staff_patrol": "yes"},
+        {"release": 0},
+        {"trigger": 2},
+        {"key": "fcfs"},
+        {"credit_effect": 2},
+        {"name": ""},
+    ],
+)
+def test_activate_policy_rejects_invalid_overrides(service: OpsService, overrides: dict) -> None:
+    with pytest.raises(OpsError) as err:
+        service.activate_policy("fcfs", overrides)
+    assert err.value.status == 422
+
+
+def test_activate_policy_accepts_valid_overrides(service: OpsService) -> None:
+    out = service.activate_policy("t15", {"release": 15, "trigger": 0.5, "staff_patrol": False})
+    assert out["key"] == "t15"
+    assert out["policy"]["release"] == 15
+    assert service.policy().key == "t15"
+
+
+def test_dashboard_preview_is_cached(service: OpsService) -> None:
+    from seatlab import service as service_module
+
+    service_module._preview_run.cache_clear()
+    calls: list[object] = []
+    real_run = service_module.run
+
+    def counting_run(*args, **kwargs):
+        calls.append(1)
+        return real_run(*args, **kwargs)
+
+    with patch.object(service_module, "run", side_effect=counting_run):
+        first = service.dashboard()
+        second = service.dashboard()
+    assert len(calls) == 2
+    assert first["preview"] == second["preview"]
+    service_module._preview_run.cache_clear()
+
+
+def test_dashboard_preview_cache_invalidates_on_policy_change(service: OpsService) -> None:
+    from seatlab import service as service_module
+
+    service_module._preview_run.cache_clear()
+    calls: list[object] = []
+    real_run = service_module.run
+
+    def counting_run(*args, **kwargs):
+        calls.append(1)
+        return real_run(*args, **kwargs)
+
+    with patch.object(service_module, "run", side_effect=counting_run):
+        service.dashboard()
+        service.activate_policy("t15", {"release": 15})
+        service.dashboard()
+    assert len(calls) == 3
+    service_module._preview_run.cache_clear()
+
+
+def test_dashboard_handles_zero_and_negative_baseline_welfare(service: OpsService) -> None:
+    from seatlab import service as service_module
+
+    service_module._preview_run.cache_clear()
+
+    def fake_run(params, policy, demand, days):
+        welfare = 100.0 if policy.key != "fcfs" else 0.0
+        return {
+            "key": policy.key,
+            "served_rate": 0.9,
+            "empty_share": 0.1,
+            "wait": 1.0,
+            "welfare_day": welfare,
+        }
+
+    with patch.object(service_module, "run", side_effect=fake_run):
+        dash = service.dashboard()
+    assert dash["preview"]["delta_pct"] is None
+    service_module._preview_run.cache_clear()
+
+    def fake_run_neg(params, policy, demand, days):
+        welfare = 100.0 if policy.key != "fcfs" else -50.0
+        return {
+            "key": policy.key,
+            "served_rate": 0.9,
+            "empty_share": 0.1,
+            "wait": 1.0,
+            "welfare_day": welfare,
+        }
+
+    with patch.object(service_module, "run", side_effect=fake_run_neg):
+        dash = service.dashboard()
+    assert dash["preview"]["delta_pct"] == 300.0
+    service_module._preview_run.cache_clear()
+
+
+def test_reserve_rolls_back_when_seat_claim_fails(service: OpsService) -> None:
+    seat = service.store.seats()[0]
+    original = service.store.claim_seat
+    service.store.claim_seat = lambda seat_id, res_id: False
+    try:
+        with pytest.raises(OpsError) as err:
+            service.reserve("T1", seat_id=seat["id"])
+        assert err.value.status == 409
+    finally:
+        service.store.claim_seat = original
+    assert service.store.reservations(student_id="T1") == []
+    assert service.store.seats()[0]["status"] == "free"
+
+
+def test_update_venue_rolls_back_on_layout_failure(service: OpsService) -> None:
+    original = service._build_seats
+
+    def boom(venue):
+        raise RuntimeError("boom")
+
+    service._build_seats = boom
+    try:
+        with pytest.raises(RuntimeError):
+            service.update_venue({"cap": 120})
+    finally:
+        service._build_seats = original
+    assert service.store.get_venue()["cap"] == 500
+    assert len(service.store.seats()) == 500
+
+
+def test_import_config_rolls_back_on_layout_failure(service: OpsService) -> None:
+    original = service._build_seats
+
+    def boom(venue):
+        raise RuntimeError("boom")
+
+    service._build_seats = boom
+    try:
+        with pytest.raises(RuntimeError):
+            service.import_config({"venue": {"cap": 120}})
+    finally:
+        service._build_seats = original
+    assert service.store.get_venue()["cap"] == 500
+    assert len(service.store.seats()) == 500
+
+
+def test_non_ascii_student_id_and_code_do_not_500(service: OpsService) -> None:
+    res = service.reserve("S-ASCII", zone="A")
+    with pytest.raises(OpsError) as err:
+        service.checkin(res["id"], "密码", res["code"])
+    assert err.value.status == 403
+    with pytest.raises(OpsError) as err2:
+        service.checkin(res["id"], "S-ASCII", "密码")
+    assert err2.value.status == 403
+
+
+def test_report_on_checked_in_seat_does_not_release(service: OpsService) -> None:
+    res = service.reserve("R1", zone="A")
+    service.checkin(res["id"], "R1", res["code"])
+    out = service.report("R2", int(res["seat_id"]), "好像没人")
+    assert out["holder_flagged"] is None
+    assert service.store.reservation(res["id"])["status"] == "checked_in"
+    assert service.student_state("R1")["points"] == 0

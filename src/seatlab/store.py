@@ -32,6 +32,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +158,14 @@ SCHEMA_VERSION = 3
 _POSTGRES_PREFIXES = ("postgresql://", "postgres://", "postgresql+psycopg://")
 
 
+def _is_locked_error(exc: BaseException) -> bool:
+    """Return True for transient SQLite lock contention errors."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
 class ConflictError(RuntimeError):
     """A concurrent writer won the race for the same seat or waitlist slot."""
 
@@ -174,6 +185,7 @@ class Store:
                 self.url = ":memory:"
         self.path = self.url  # backwards-compatible name
         self._lock = threading.RLock()
+        self._tx_depth = 0
         if self.url.lower().startswith(_POSTGRES_PREFIXES):
             self.backend = "postgres"
             try:
@@ -194,7 +206,15 @@ class Store:
             self._db = sqlite3.connect(self.url, check_same_thread=False)
             self._db.row_factory = sqlite3.Row
             with self._lock:
-                self._db.execute("PRAGMA journal_mode=WAL")
+                self._db.execute("PRAGMA busy_timeout=15000")
+                for attempt in range(100):
+                    try:
+                        self._db.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_locked_error(exc) or attempt == 99:
+                            raise
+                        time.sleep(0.05)
                 self._db.execute("PRAGMA foreign_keys=ON")
             self._init_schema(SCHEMA)
         self._ensure_venue()
@@ -206,10 +226,76 @@ class Store:
     def _init_schema(self, schema: str) -> None:
         with self._lock:
             if self.backend == "sqlite":
-                self._db.executescript(schema)
-                self._db.commit()
+                for attempt in range(100):
+                    try:
+                        self._db.executescript(schema)
+                        self._db.commit()
+                        return
+                    except sqlite3.OperationalError as exc:
+                        if not _is_locked_error(exc) or attempt == 99:
+                            raise
+                        time.sleep(0.05)
             else:
-                self._db.execute(schema)
+                last_exc: Exception | None = None
+                for _ in range(3):
+                    try:
+                        self._db.execute(schema)
+                        return
+                    except Exception as exc:
+                        last_exc = exc
+                        if exc.__class__.__name__ not in (
+                            "UniqueViolation",
+                            "IntegrityError",
+                            "DuplicateTable",
+                        ):
+                            raise
+                if last_exc is not None:
+                    raise last_exc
+
+    @contextmanager
+    def transaction(self, *, immediate: bool = False) -> Iterator[None]:
+        """Run several statements atomically on this Store connection.
+
+        SQLite uses ``BEGIN IMMEDIATE`` so concurrent writers queue on the
+        database lock instead of interleaving read-then-write sequences.
+        Nested calls join the outer transaction; inner ``_commit`` calls are
+        deferred until the outermost block exits.
+        """
+        with self._lock:
+            if self._tx_depth == 0:
+                if self.backend == "sqlite":
+                    if self._db.in_transaction:
+                        self._db.commit()
+                    for attempt in range(100):
+                        try:
+                            self._db.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if not _is_locked_error(exc) or attempt == 99:
+                                raise
+                            time.sleep(0.05)
+                else:
+                    self._db.execute("BEGIN")
+                self._tx_depth = 1
+            else:
+                self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    if self.backend == "sqlite":
+                        self._db.rollback()
+                    else:
+                        self._db.execute("ROLLBACK")
+                raise
+            else:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    if self.backend == "sqlite":
+                        self._db.commit()
+                    else:
+                        self._db.execute("COMMIT")
 
     def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
         """Run one statement; return the first column of a RETURNING row."""
@@ -255,30 +341,40 @@ class Store:
         return dict(row) if row else None
 
     def _commit(self) -> None:
-        if self.backend == "sqlite":
+        if self.backend == "sqlite" and self._tx_depth == 0:
             self._db.commit()
 
     # ------------------------------------------------------------------ utils
     def _ensure_venue(self) -> None:
-        row = self._fetchone("SELECT value FROM settings WHERE key='venue'")
-        if row is None:
+        with self.transaction(immediate=True):
             self._execute(
-                "INSERT INTO settings(key, value) VALUES('venue', ?)",
+                "INSERT INTO settings(key, value) VALUES('venue', ?) ON CONFLICT(key) DO NOTHING",
                 (json.dumps(DEFAULT_VENUE, ensure_ascii=False),),
             )
-            self._commit()
-        version = self._fetchone("SELECT value FROM settings WHERE key='schema_version'")
-        if version is None:
             self._execute(
-                "INSERT INTO settings(key, value) VALUES('schema_version', ?)",
+                "INSERT INTO settings(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO NOTHING",
                 (str(SCHEMA_VERSION),),
             )
-            self._commit()
-        elif int(version["value"]) > SCHEMA_VERSION:
-            raise RuntimeError(
-                f"database schema v{version['value']} is newer than this build "
-                f"(v{SCHEMA_VERSION}); upgrade SeatLab instead of downgrading the database"
-            )
+            version = self._fetchone("SELECT value FROM settings WHERE key='schema_version'")
+            if version is None:
+                raise RuntimeError("failed to initialize schema_version")
+            try:
+                current = int(version["value"])
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"invalid schema_version in settings: {version['value']!r}"
+                ) from exc
+            if current > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"database schema v{current} is newer than this build "
+                    f"(v{SCHEMA_VERSION}); upgrade SeatLab instead of downgrading the database"
+                )
+            if current < SCHEMA_VERSION:
+                self._execute(
+                    "UPDATE settings SET value=? WHERE key='schema_version'",
+                    (str(SCHEMA_VERSION),),
+                )
 
     @property
     def schema_version(self) -> int:
@@ -403,6 +499,8 @@ class Store:
         unknown = set(fields) - self._RES_FIELDS
         if unknown:
             raise ValueError(f"unknown reservation fields: {sorted(unknown)}")
+        if not fields:
+            return
         assignments = ", ".join(f"{k}=?" for k in fields)
         self._execute(
             f"UPDATE reservations SET {assignments} WHERE id=?",
@@ -458,12 +556,28 @@ class Store:
             (student_id,),
         )
 
-    def active_reservations_all(self, limit: int = 1000) -> list[dict[str, Any]]:
+    def active_reservations_all(self, limit: int | None = 1000) -> list[dict[str, Any]]:
         """Every seat currently held, newest first — used by the control plane."""
-        return self._fetchall(
+        sql = (
             "SELECT * FROM reservations WHERE status IN"
-            " ('reserved','checked_in','away') ORDER BY id DESC LIMIT ?",
-            (limit,),
+            " ('reserved','checked_in','away') ORDER BY id DESC"
+        )
+        if limit is None:
+            return self._fetchall(sql)
+        return self._fetchall(sql + " LIMIT ?", (limit,))
+
+    def has_active_reservations(self) -> bool:
+        """Return True if any reservation is currently active (no row limit)."""
+        row = self._fetchone(
+            "SELECT 1 AS present FROM reservations WHERE status IN"
+            " ('reserved','checked_in','away') LIMIT 1"
+        )
+        return row is not None
+
+    def reservations_since(self, since_iso: str, limit: int = 10_000) -> list[dict[str, Any]]:
+        return self._fetchall(
+            "SELECT * FROM reservations WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+            (since_iso, limit),
         )
 
     def due_reservations(self, now_iso: str) -> list[dict[str, Any]]:
@@ -472,9 +586,9 @@ class Store:
             "SELECT * FROM reservations WHERE"
             " (status='reserved' AND expires_at <= ?) OR"
             " (status='checked_in' AND expires_at <= ?) OR"
-            " (status='away' AND away_until <= ?)"
+            " (status='away' AND (away_until <= ? OR expires_at <= ?))"
             " ORDER BY id",
-            (now_iso, now_iso, now_iso),
+            (now_iso, now_iso, now_iso, now_iso),
         )
 
     def free_seat_ids(self, zone: str | None = None) -> list[int]:

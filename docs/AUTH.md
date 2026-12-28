@@ -12,6 +12,8 @@
 
 `SEATLAB_TRUST_HEADER=1` 可以在迁移期让 CAS/OAuth 部署继续接受 `X-Student-ID`，用于灰度；上线完成后应设为 `0`。默认在 SSO 模式下为 `0`。
 
+`header` 模式下若未设置 `SEATLAB_ADMIN_KEY`，管理端 `/api/v1/admin/*` 仅对回环地址开放；非回环访问必须配置 Admin Key、馆员 SSO，或在明确知情的开发环境设置 `SEATLAB_ALLOW_INSECURE_HEADER=1`。
+
 ## 2. 最小配置
 
 ```bash
@@ -110,7 +112,7 @@ location / {
 }
 ```
 
-若无法设置 `SEATLAB_PUBLIC_URL`，服务会从 `X-Forwarded-Proto/Host` 推导，但 CAS 的 `service` 参数对一致性要求很严，生产环境建议显式配置。
+默认**不会**信任客户端可伪造的 `X-Forwarded-Proto/Host`：未配置 `SEATLAB_PUBLIC_URL` 时，回调基址直接取请求自身的 `base_url`（由反向代理设置的 `Host` 决定）。只有明确设置 `SEATLAB_TRUST_FORWARDED_HEADERS=1`（仅限受信任的反向代理后面）时才会采用 `X-Forwarded-Proto/Host`；生产环境仍建议显式配置 `SEATLAB_PUBLIC_URL`，因为 CAS 的 `service` 参数对一致性要求很严。
 
 ## 8. 多实例与 PostgreSQL
 
@@ -131,7 +133,7 @@ seatlab serve --workers 2
 
 因此可以安全地跑 `--workers N` 或多个容器；建议仍然只让一个实例执行“闭馆清场”类批处理（目前没有内置定时清场，清场是馆员手动操作）。
 
-从 1.2 升级：`schema_version` 会自动从 2 升到 3（新增 `sessions` 表与两个部分唯一索引）。**如果旧库里已经存在同一座位的多条活跃预约，建索引会失败**——先人工清理重复预约再启动，或新建库后导出/导入场馆配置。
+从 1.2 升级：`schema_version` 会自动从 2 升到 3（新增 `sessions` 表与两个部分唯一索引），启动时会把旧版本标记更新为 3。**如果旧库里已经存在同一座位的多条活跃预约，建索引会失败**——先人工清理重复预约再启动，或新建库后导出/导入场馆配置。
 
 ## 9. 测试覆盖
 

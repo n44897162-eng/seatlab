@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -114,6 +115,7 @@ def test_cas_login_callback_and_csrf(tmp_path):
         admin_key="admin-secret",
         auth_config=cas_config(),
         auth_client=cas_client(),
+        now=lambda: datetime(2026, 11, 21, 9, 0),
     )
     tc = TestClient(app, follow_redirects=False)
     state = start_cas_login(tc)
@@ -372,3 +374,48 @@ def test_expired_session_is_rejected(tmp_path):
     # The auth service and HTTP layer share the injected clock; jump 13 hours.
     app.state.auth._now = lambda: clock + timedelta(hours=13)
     assert tc.get("/auth/me").json()["authenticated"] is False
+
+
+def test_forwarded_headers_are_ignored_unless_trusted(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "fwd.db"),
+        auth_config=cas_config(public_url="", cas_service="", trust_forwarded_headers=False),
+        auth_client=cas_client(),
+    )
+    tc = TestClient(app, follow_redirects=False)
+    response = tc.get(
+        "/auth/login?next=/app",
+        headers={"X-Forwarded-Host": "evil.example", "X-Forwarded-Proto": "https"},
+    )
+    assert response.status_code == 302
+    assert "evil.example" not in response.headers["location"]
+    assert "testserver" in response.headers["location"]
+
+    trusted = create_app(
+        db_path=str(tmp_path / "fwd2.db"),
+        auth_config=cas_config(public_url="", cas_service="", trust_forwarded_headers=True),
+        auth_client=cas_client(),
+    )
+    tc2 = TestClient(trusted, follow_redirects=False)
+    response2 = tc2.get(
+        "/auth/login?next=/app",
+        headers={"X-Forwarded-Host": "lib.example.edu", "X-Forwarded-Proto": "https"},
+    )
+    assert response2.status_code == 302
+    assert (
+        "service=https%3A%2F%2Flib.example.edu%2Fauth%2Fcallback" in response2.headers["location"]
+    )
+
+
+def test_non_ascii_state_is_rejected_cleanly(tmp_path):
+    app = create_app(
+        db_path=str(tmp_path / "nonascii.db"),
+        auth_config=cas_config(admin_ids=()),
+        auth_client=cas_client(),
+        now=lambda: datetime(2026, 11, 21, 9, 0),
+    )
+    tc = TestClient(app, follow_redirects=False)
+    start_cas_login(tc)
+    bad = tc.get("/auth/callback?ticket=ST-good&state=%E5%AF%86%E7%A0%81")
+    assert bad.status_code == 400
+    assert "mismatch" in bad.text

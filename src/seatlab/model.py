@@ -8,8 +8,9 @@ message; the API layer turns those into HTTP 422 responses.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
 from .constants import DAY_MINUTES
 
@@ -57,17 +58,29 @@ class Params:
             ("patience_min", 1, 240),
             ("value_median", 0.05, 50),
             ("value_sigma", 0.01, 2),
+            ("wait_disu", 0, 5),
+            ("monitor_cost_per_seat_day", 0, 20),
             ("alt_value_frac", 0, 1),
             ("open_minutes", 60, DAY_MINUTES),
             ("days", 1, 365),
+            ("seed", 0, 2**32 - 1),
+            ("daily_demand_jitter", 0, 0.5),
         ]
         for name, lo, hi in checks:
             value = getattr(self, name)
             if not lo <= value <= hi:
                 raise ValueError(f"params.{name} must be within [{lo}, {hi}], got {value}")
-        for name in ("n_away", "n_short", "n_class", "hoard_mu", "hoard_kappa", "rejoin_prob"):
+        for name in ("n_away", "n_short", "n_class", "rejoin_prob"):
             if getattr(self, name) < 0:
                 raise ValueError(f"params.{name} must be non-negative")
+        if self.rejoin_prob > 1:
+            raise ValueError("params.rejoin_prob must be within [0, 1]")
+        for name in ("hoard_mu", "hoard_kappa"):
+            value = getattr(self, name)
+            if value <= 0:
+                raise ValueError(f"params.{name} must be positive")
+            if value > 50:
+                raise ValueError(f"params.{name} must be within (0, 50], got {value}")
         if self.mean_present_h * 60 >= self.open_minutes:
             raise ValueError("mean_present_h must be shorter than the opening window")
 
@@ -126,6 +139,8 @@ class Policy:
             raise ValueError("policy.patrol_interval must be non-negative")
         if self.patrol_grace < 0:
             raise ValueError("policy.patrol_grace must be non-negative")
+        if not 0 <= self.credit_effect <= 1:
+            raise ValueError("policy.credit_effect must be within [0, 1]")
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -208,3 +223,61 @@ def resolve_policy(key: str | Policy, **overrides) -> Policy:
     if key not in PRESET_POLICIES:
         raise ValueError(f"unknown policy {key!r}; expected one of {sorted(PRESET_POLICIES)}")
     return replace(PRESET_POLICIES[key], **overrides) if overrides else PRESET_POLICIES[key]
+
+
+def validate_policy_overrides(key: str, overrides: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate and normalise policy override fields for ``key``.
+
+    Raises ``ValueError`` for unknown fields, wrong types or out-of-range
+    values so both the service layer and the HTTP schema can return 422.
+    """
+    if not isinstance(overrides, dict):
+        raise ValueError("policy overrides must be an object")
+    if key not in PRESET_POLICIES:
+        raise ValueError(f"unknown policy {key!r}; expected one of {sorted(PRESET_POLICIES)}")
+    allowed = set(Policy.__dataclass_fields__) - {"key"}
+    unknown = sorted(set(overrides) - allowed)
+    if unknown:
+        raise ValueError(f"unknown policy override fields: {', '.join(unknown)}")
+    cleaned: dict[str, Any] = {}
+    for name, value in overrides.items():
+        if name == "name":
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 80:
+                raise ValueError("policy override 'name' must be a string of 1-80 characters")
+            cleaned[name] = value
+        elif name in ("credit", "staff_patrol"):
+            if not isinstance(value, bool):
+                raise ValueError(f"policy override '{name}' must be a boolean")
+            cleaned[name] = value
+        elif name == "release":
+            if value is None:
+                cleaned[name] = None
+            elif isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("policy override 'release' must be an integer or null")
+            else:
+                cleaned[name] = value
+        elif name == "price":
+            if value is None:
+                cleaned[name] = None
+            elif (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError("policy override 'price' must be a number or null")
+            else:
+                cleaned[name] = float(value)
+        elif name in ("checkin", "patrol_interval", "patrol_grace"):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"policy override '{name}' must be an integer")
+            cleaned[name] = value
+        else:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError(f"policy override '{name}' must be a number")
+            cleaned[name] = float(value)
+    resolve_policy(key, **cleaned)
+    return cleaned

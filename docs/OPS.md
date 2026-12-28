@@ -39,7 +39,7 @@
 |---|---|---|
 | `no_show` | 1 | 预约后 15 分钟（可配置）未签到 |
 | `away_overrun` | 2 | 暂离超过上限未回 |
-| `reported_hoarding` | 2 | 被他人举报且确实未签到 |
+| `reported_hoarding` | 2 | 经馆员核实确属占座后记录（学生举报仅进入工单队列，不自动扣分） |
 
 同一学生在 30 天窗口内累计 ≥ 3 分（可配置）即暂停预约 7 天；馆员可在控制台**豁免**任意一条记录（申诉通道）。
 
@@ -53,7 +53,7 @@
 
 ## 2. 控制端 `/api/v1/admin/*`
 
-鉴权顺序：`X-Admin-Key`（应急密钥，可留空）→ 馆员 SSO 会话（`role=admin`，需 `X-CSRF-Token`）。`cas/oauth` 模式下未设置 Admin Key 时**不会**放行匿名请求；只有 `header` 开发模式才允许完全开放。
+鉴权顺序：`X-Admin-Key`（应急密钥，可留空）→ 馆员 SSO 会话（`role=admin`，需 `X-CSRF-Token`）。`cas/oauth` 模式下未设置 Admin Key 时**不会**放行匿名请求；`header` 模式下未设置 Admin Key 时，仅允许来自回环地址（`127.0.0.1` / `::1` / `localhost`）的请求，或显式设置 `SEATLAB_ALLOW_INSECURE_HEADER=1` 的开发环境。非回环地址必须配置 `SEATLAB_ADMIN_KEY`、馆员 SSO，或显式承担风险开启该开关。
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
@@ -87,18 +87,18 @@
 | GET | `/venue` · `/availability` · `/seats` · `/announcements` | 场馆、分区域空位、座位图、通知；`availability` 含 `minutes_to_close` |
 | POST | `/reservations` | 预约：`{zone?, seat_id?, minutes?}`；超时或闭馆前不足 30 分钟拒绝，时长自动收缩并返回 `requested_minutes / clamped / close_at` |
 | POST | `/reservations/{id}/checkin` | 4 位签到码；错误码 403、超时 409（已被回收） |
-| POST | `/reservations/{id}/away` | 暂离 ≤ 上限（默认 30 分钟） |
-| POST | `/reservations/{id}/back` | 暂离回来；超时返回 410 |
+| POST | `/reservations/{id}/away` | 暂离 ≤ 上限（默认 30 分钟）；`away_until` 同时受闭馆时间与会话 `expires_at` 约束 |
+| POST | `/reservations/{id}/back` | 暂离回来；暂离超时或会话已结束返回 410 |
 | DELETE | `/reservations/{id}?student_id=...` | 主动释放 |
 | GET | `/me?student_id=...` | 当前预约、信用分、是否封禁、候补详情（区域/位次/加入时间） |
-| POST | `/reports` | 举报占座；若对方确实未签到，其预约立即回收并记 2 分 |
+| POST | `/reports` | 举报占座，生成待处理工单；不会自动回收预约或扣分，需馆员核实后处理（可强制释放/豁免）；不能举报自己的预约 |
 | POST/DELETE | `/waitlist` | 加入/退出候补（按区域 FIFO）；加入前校验开闭馆、区域与封禁状态 |
 
-防刷：应用端写操作按「学生 + 动作」做 60 秒滑动窗口限流（`SEATLAB_APP_RATE`，默认 60 次/分钟，举报默认 15 次/分钟），超限返回 429。
+防刷：应用端写操作（预约、签到、暂离、回来、释放、举报、候补加入/退出）按「学生 + 动作」做 60 秒滑动窗口限流（`SEATLAB_APP_RATE`，默认 60 次/分钟，举报默认 15 次/分钟），超限返回 429。限流器为进程内有界字典（定期清理过期键并限制键数量）；多 worker 部署时各 worker 独立计数，建议同时保留 nginx 的 `limit_req`。
 
 ## 4. 身份认证与权限
 
-- 默认 `SEATLAB_AUTH_MODE=header`，只信任 `X-Student-ID`，**仅限内网或已验证的反向代理**。
+- 默认 `SEATLAB_AUTH_MODE=header`，只信任 `X-Student-ID`，**仅限内网或已验证的反向代理**；`seatlab serve` 默认只监听 `127.0.0.1`。
 - 公网部署设置 `cas` 或 `oauth`，并配置 `SEATLAB_PUBLIC_URL`、`SEATLAB_SESSION_SECRET`；见 [`AUTH.md`](AUTH.md)。
 - 馆员权限来自 `SEATLAB_ADMIN_IDS`（学号/工号）或 IdP 的 `role/groups`；`X-Admin-Key` 作为 IdP 故障时的应急入口。
 - 学生会话默认 12 小时，数据库存 token 哈希；`seatlab sessions` / `revoke-sessions` 可审计与强制下线。

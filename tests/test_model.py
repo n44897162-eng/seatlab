@@ -105,3 +105,31 @@ def test_policy_keys_are_stable() -> None:
         "price",
     }
     assert PRESET_POLICIES["price"].price == 2.0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("wait_disu", -1),
+        ("wait_disu", 6),
+        ("monitor_cost_per_seat_day", -1),
+        ("monitor_cost_per_seat_day", 21),
+        ("daily_demand_jitter", -0.5),
+        ("daily_demand_jitter", 0.6),
+        ("hoard_mu", 0),
+        ("hoard_kappa", 0),
+        ("hoard_mu", -1),
+        ("hoard_kappa", -1),
+        ("seed", -1),
+        ("rejoin_prob", 1.5),
+    ],
+)
+def test_params_validate_previously_missing_fields(field: str, value: float) -> None:
+    with pytest.raises(ValueError, match=field):
+        Params(**{field: value})
+
+
+@pytest.mark.parametrize("value", [-0.1, 2.0])
+def test_policy_rejects_invalid_credit_effect(value: float) -> None:
+    with pytest.raises(ValueError, match="credit_effect"):
+        Policy(credit=True, credit_effect=value)

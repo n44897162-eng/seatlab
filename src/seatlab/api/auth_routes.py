@@ -7,18 +7,17 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from ..auth import AuthConfig, AuthError, AuthService, esc
+from ..auth import AuthConfig, AuthError, AuthService, esc, resolve_public_base
 
 
 def _public_base(request: Request, config: AuthConfig) -> str:
-    if config.public_url:
-        return config.public_url.rstrip("/")
-    forwarded_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
-    forwarded_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
-    if forwarded_host:
-        scheme = forwarded_proto or request.url.scheme
-        return f"{scheme}://{forwarded_host}".rstrip("/")
-    return str(request.base_url).rstrip("/")
+    return resolve_public_base(
+        config,
+        request_base_url=str(request.base_url),
+        request_scheme=request.url.scheme,
+        forwarded_proto=request.headers.get("X-Forwarded-Proto") or "",
+        forwarded_host=request.headers.get("X-Forwarded-Host") or "",
+    )
 
 
 def _failure(message: str, status: int) -> HTMLResponse:

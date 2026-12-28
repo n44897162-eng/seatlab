@@ -339,7 +339,8 @@ def simulate_day(
                     holder[seat] = sid
                     s["seat"] = seat
                     booked_cnt += 1
-                    push(max(s["arr"] + pol.checkin, now + 1), "expire", sid)
+                    expire_at = min(max(s["arr"] + pol.checkin, now + 1), p.open_minutes - 1)
+                    push(max(expire_at, now), "expire", sid)
 
             elif kind == "expire":
                 seat = s["seat"]
@@ -510,7 +511,7 @@ def simulate_day(
             s["realized"] = s["present"] - max(
                 0.0, s["present_left"] - (p.open_minutes - s["last_resume"])
             )
-        elif s["state"] in ("done", "away_hold", "away_free", "left"):
+        elif s["state"] in ("done", "away_hold", "away_free", "left", "waiting"):
             s["realized"] = s["present"] - s["present_left"]
         else:
             s["realized"] = 0.0

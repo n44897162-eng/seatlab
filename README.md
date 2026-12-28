@@ -234,8 +234,8 @@ seatlab ops-status --db /tmp/demo.db           # 与看板同款 JSON
 三种方式，见 [`docs/DEPLOY.md`](docs/DEPLOY.md)：
 
 ```bash
-# 1) Docker
-docker compose up -d --build
+# 1) Docker（必须显式提供 SEATLAB_ADMIN_KEY；端口默认只绑定 127.0.0.1）
+SEATLAB_ADMIN_KEY='换成随机串' docker compose up -d --build
 
 # 2) 裸机 + systemd
 sudo cp deploy/systemd/seatlab.service /etc/systemd/system/
@@ -253,7 +253,9 @@ sudo cp deploy/nginx/seatlab.conf /etc/nginx/sites-available/seatlab
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `SEATLAB_API_KEY` | 空 | 非空时仿真端点强制 `X-API-Key` 校验 |
-| `SEATLAB_ADMIN_KEY` | 空 | 控制台 `/api/v1/admin/*` 的 `X-Admin-Key`，生产必设 |
+| `SEATLAB_ADMIN_KEY` | 空 | 控制台 `/api/v1/admin/*` 的 `X-Admin-Key`，生产必设；`header` 模式无 Key 时仅回环可访问管理端 |
+| `SEATLAB_ALLOW_INSECURE_HEADER` | `0` | 仅回环开发用：允许 `header` 模式无 Admin Key 访问管理端；公网禁用 |
+| `SEATLAB_TRUST_FORWARDED_HEADERS` | `0` | 仅在受信任反向代理后信任 `X-Forwarded-Proto/Host`；优先配置 `SEATLAB_PUBLIC_URL` |
 | `SEATLAB_APP_KEY` | 空 | 学生端写操作的 `X-App-Key`（自助机场景） |
 | `SEATLAB_DB` | `:memory:` | 数据库 URL：SQLite 路径/`sqlite:///...`，或 `postgresql://...` |
 | `SEATLAB_APP_RATE` | `60` | 学生端每学生每动作每分钟上限 |

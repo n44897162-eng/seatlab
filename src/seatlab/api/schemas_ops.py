@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from ..model import PRESET_POLICIES, validate_policy_overrides
 
 
 class VenuePatch(BaseModel):
@@ -36,6 +38,12 @@ class PolicyActivateIn(BaseModel):
 
     key: str
     overrides: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_overrides(self) -> PolicyActivateIn:
+        if self.key in PRESET_POLICIES:
+            validate_policy_overrides(self.key, self.overrides)
+        return self
 
 
 class PlanIn(BaseModel):

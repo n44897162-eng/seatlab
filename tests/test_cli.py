@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,7 @@ def test_auth_status_and_session_revoke(tmp_path: Path) -> None:
     from seatlab.store import Store
 
     store = Store(str(db))
+    now = datetime.now()
     for i in (1, 2):
         store.create_session(
             {
@@ -159,8 +161,8 @@ def test_auth_status_and_session_revoke(tmp_path: Path) -> None:
                 "student_id": "20241001",
                 "role": "student",
                 "csrf": f"csrf-{i}",
-                "created_at": f"2026-11-21T1{i}:00:00",
-                "expires_at": "2026-11-22T10:00:00",
+                "created_at": (now - timedelta(hours=3 - i)).isoformat(timespec="seconds"),
+                "expires_at": (now + timedelta(hours=2)).isoformat(timespec="seconds"),
             }
         )
     store.close()
@@ -181,3 +183,27 @@ def test_auth_status_and_session_revoke(tmp_path: Path) -> None:
     assert json.loads(revoked.stdout)["revoked"] == 2
     listing = run_cli("sessions", "--db", str(db))
     assert "20241001" not in listing.stdout
+
+
+def test_cli_handles_zero_division_overflow_and_missing_dir(tmp_path: Path) -> None:
+    out = run_cli("validate", "--n", "0")
+    assert out.returncode == 2
+    assert "error:" in out.stderr
+    assert "Traceback" not in out.stderr
+
+    out = run_cli("simulate", "--demand", "inf")
+    assert out.returncode == 2
+    assert "error:" in out.stderr
+    assert "Traceback" not in out.stderr
+
+    for bad in ("0", "4", "nan"):
+        out = run_cli("simulate", "--demand", bad)
+        assert out.returncode == 2, bad
+        assert "error:" in out.stderr, bad
+        assert "Traceback" not in out.stderr, bad
+
+    missing = tmp_path / "missing-dir" / "grid.json"
+    out = run_cli("optimize", "--cap", "120", "--days", "1", "--out", str(missing))
+    assert out.returncode == 2
+    assert "error:" in out.stderr
+    assert "Traceback" not in out.stderr

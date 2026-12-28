@@ -9,10 +9,16 @@ between backends.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from seatlab.service import OpsError, OpsService
 from seatlab.store import ConflictError, Store
+
+
+def fixed_now() -> datetime:
+    return datetime(2026, 11, 21, 9, 0)
 
 
 def reservation_row(seat_id: int, student_id: str = "20241001") -> dict:
@@ -32,13 +38,13 @@ def test_two_stores_cannot_hold_the_same_seat(tmp_path):
     url = str(tmp_path / "shared.db")
     a, b = Store(url), Store(url)
     assert a.backend == b.backend == "sqlite"
-    svc_a = OpsService(a)
+    svc_a = OpsService(a, now=fixed_now)
     seat = svc_a.store.seats()[0]
     svc_a.reserve("20241001", seat_id=seat["id"])
     with pytest.raises(ConflictError):
         b.insert_reservation(reservation_row(seat["id"], "20241002"))
     with pytest.raises(OpsError) as exc:
-        OpsService(b).reserve("20241002", seat_id=seat["id"])
+        OpsService(b, now=fixed_now).reserve("20241002", seat_id=seat["id"])
     assert exc.value.status == 409
     assert a.reservation(1) is not None
     a.close()
@@ -48,7 +54,7 @@ def test_two_stores_cannot_hold_the_same_seat(tmp_path):
 def test_conditional_transition_has_exactly_one_winner(tmp_path):
     url = str(tmp_path / "shared.db")
     a, b = Store(url), Store(url)
-    svc = OpsService(a)
+    svc = OpsService(a, now=fixed_now)
     seat = svc.store.seats()[0]
     res_id = svc.reserve("20241001", seat_id=seat["id"])["id"]
     a.update_reservation(res_id, status="reserved")
@@ -143,7 +149,7 @@ def test_postgres_store_round_trip(pg_url, pg_clean):
     store = Store(pg_url)
     assert store.backend == "postgres"
     assert store.schema_version == 3
-    svc = OpsService(store)
+    svc = OpsService(store, now=fixed_now)
     venue = svc.venue()
     assert venue["cap"] == len(store.seats())
     seat = store.seats()[0]
@@ -198,7 +204,7 @@ def test_app_runs_on_postgres(pg_url, pg_clean):
 
     from seatlab.api.app import create_app
 
-    app = create_app(db_path=pg_url)
+    app = create_app(db_path=pg_url, now=fixed_now)
     tc = TestClient(app)
     health = tc.get("/healthz").json()
     assert health["storage"] == "postgres"
@@ -223,13 +229,7 @@ def test_expired_sessions_are_not_counted_as_active():
         "csrf": "c",
         "created_at": "2026-11-21T08:00:00",
     }
-    store.create_session(
-        {**base, "token_hash": "a" * 64, "expires_at": "2026-11-21T08:30:00"}
-    )
-    store.create_session(
-        {**base, "token_hash": "b" * 64, "expires_at": "2026-11-21T10:00:00"}
-    )
-    rows = store.sessions(
-        active_only=True, limit=10, now_iso="2026-11-21T09:00:00"
-    )
+    store.create_session({**base, "token_hash": "a" * 64, "expires_at": "2026-11-21T08:30:00"})
+    store.create_session({**base, "token_hash": "b" * 64, "expires_at": "2026-11-21T10:00:00"})
+    rows = store.sessions(active_only=True, limit=10, now_iso="2026-11-21T09:00:00")
     assert [row["token_hash"] for row in rows] == ["b" * 64]

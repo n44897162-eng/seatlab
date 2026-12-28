@@ -8,7 +8,6 @@ the service is safe to run with several uvicorn workers.
 
 from __future__ import annotations
 
-import hmac
 import os
 import threading
 import time
@@ -24,9 +23,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
-from ..auth import AuthConfig, AuthError, AuthService
+from ..auth import AuthConfig, AuthError, AuthService, consteq
 from ..constants import DAY_MINUTES, HOUR_WEIGHTS
 from ..engine import run
+from ..metrics import bump_path, prom_escape, route_label
 from ..model import POLICY_DESCRIPTIONS, PRESET_POLICIES, Params, Policy
 from ..service import OpsError, OpsService
 from ..store import Store
@@ -112,7 +112,7 @@ def _bump(path: str, status: int, hits: int, misses: int, seconds: float) -> Non
         _STATS["engine_seconds"] = float(_STATS["engine_seconds"]) + seconds
         by_path = _STATS["by_path"]
         assert isinstance(by_path, dict)
-        by_path[path] = by_path.get(path, 0) + 1
+        bump_path(by_path, path)
 
 
 def create_app(
@@ -187,8 +187,10 @@ def create_app(
         if after.hits > before.hits or after.misses > before.misses:
             response.headers["X-SeatLab-Cache"] = "hit" if after.hits > before.hits else "miss"
         if request.url.path != "/metrics":
+            route = request.scope.get("route")
+            template = getattr(route, "path", None)
             _bump(
-                request.url.path,
+                route_label(template if isinstance(template, str) else None),
                 response.status_code,
                 after.hits - before.hits,
                 after.misses - before.misses,
@@ -197,7 +199,7 @@ def create_app(
         return response
 
     def require_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
-        if api_key and not hmac.compare_digest(x_api_key or "", api_key):
+        if api_key and not consteq(x_api_key or "", api_key):
             raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
 
     @app.exception_handler(ValueError)
@@ -221,7 +223,7 @@ def create_app(
             body = [
                 "# HELP seatlab_info Static build information.",
                 "# TYPE seatlab_info gauge",
-                f'seatlab_info{{version="{__version__}",storage="{store.backend}",auth="{auth_config.mode}"}} 1',
+                f'seatlab_info{{version="{prom_escape(__version__)}",storage="{prom_escape(store.backend)}",auth="{prom_escape(auth_config.mode)}"}} 1',
                 "# HELP seatlab_requests_total HTTP requests served.",
                 "# TYPE seatlab_requests_total counter",
                 f"seatlab_requests_total {_STATS['requests']}",
@@ -246,7 +248,8 @@ def create_app(
             by_path = _STATS["by_path"]
             assert isinstance(by_path, dict)
             body.extend(
-                f'seatlab_requests_by_path{{path="{p}"}} {c}' for p, c in sorted(by_path.items())
+                f'seatlab_requests_by_path{{path="{prom_escape(p)}"}} {c}'
+                for p, c in sorted(by_path.items())
             )
         return Response("\n".join(body) + "\n", media_type="text/plain; version=0.0.4")
 
@@ -318,14 +321,20 @@ def create_app(
             for key in body.policies
         ]
         base = rows[0]
-        base_welfare = max(base["welfare_day"], 1e-9)
+        base_welfare = base["welfare_day"]
+        denom = abs(base_welfare)
         best = max(rows, key=lambda r: r["welfare_day"])
         return CompareOut(
             rows=[_metrics(r) for r in rows],
             base_key=base["key"],
             best_welfare_key=best["key"],
             welfare_gain_pct={
-                r["key"]: round((r["welfare_day"] / base_welfare - 1) * 100, 2) for r in rows
+                r["key"]: (
+                    round((r["welfare_day"] - base_welfare) / denom * 100, 2)
+                    if denom >= 1e-9
+                    else 0.0
+                )
+                for r in rows
             },
         )
 
