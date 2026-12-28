@@ -6,7 +6,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-seatlab}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-seatlab}
     volumes:
       - seatlab-pg:/var/lib/postgresql/data
@@ -23,7 +23,7 @@ services:
       dockerfile: Dockerfile
     image: seatlab:1.4.0
     environment:
-      SEATLAB_DB: postgresql://${POSTGRES_USER:-seatlab}:${POSTGRES_PASSWORD:-change-me}@db:5432/${POSTGRES_DB:-seatlab}
+      SEATLAB_DB: postgresql://${POSTGRES_USER:-seatlab}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-seatlab}
       SEATLAB_API_KEY: ${SEATLAB_API_KEY:-}
       SEATLAB_ADMIN_KEY: ${SEATLAB_ADMIN_KEY:-}
       SEATLAB_APP_KEY: ${SEATLAB_APP_KEY:-}
@@ -31,6 +31,8 @@ services:
       SEATLAB_AUTH_MODE: ${SEATLAB_AUTH_MODE:-oauth}
       SEATLAB_PUBLIC_URL: ${SEATLAB_PUBLIC_URL:-}
       SEATLAB_SESSION_SECRET: ${SEATLAB_SESSION_SECRET:-}
+      SEATLAB_ALLOW_INSECURE_HEADER: ${SEATLAB_ALLOW_INSECURE_HEADER:-}
+      SEATLAB_TRUST_FORWARDED_HEADERS: ${SEATLAB_TRUST_FORWARDED_HEADERS:-}
       SEATLAB_ADMIN_IDS: ${SEATLAB_ADMIN_IDS:-}
       SEATLAB_ADMIN_ROLES: ${SEATLAB_ADMIN_ROLES:-admin,librarian,staff}
       SEATLAB_CAS_BASE: ${SEATLAB_CAS_BASE:-}
@@ -46,7 +48,7 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "${SEATLAB_PORT:-8000}:8000"
+      - "127.0.0.1:${SEATLAB_PORT:-8000}:8000"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import sys,urllib.request;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3).status==200 else 1)"]

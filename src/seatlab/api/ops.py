@@ -12,14 +12,12 @@ Both are thin adapters: all rules live in :class:`seatlab.service.OpsService`.
 
 from __future__ import annotations
 
-import hmac
-import threading
-import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
-from ..auth import AuthService
+from ..auth import AuthService, consteq, insecure_header_allowed
+from ..ratelimit import RateLimiter
 from ..service import OpsError, OpsService
 from .schemas_ops import (
     AnnounceIn,
@@ -37,25 +35,19 @@ from .schemas_ops import (
     WaiveIn,
 )
 
-_RATE_LOCK = threading.Lock()
-_RATE: dict[str, list[float]] = {}
+_RATE = RateLimiter()
 
 
 def _check_rate(key: str, limit_per_min: int) -> None:
     if limit_per_min <= 0:
         return
-    now = time.monotonic()
-    with _RATE_LOCK:
-        bucket = [t for t in _RATE.get(key, []) if now - t < 60]
-        if len(bucket) >= limit_per_min:
-            raise HTTPException(status_code=429, detail="too many requests; retry shortly")
-        bucket.append(now)
-        _RATE[key] = bucket
+    if not _RATE.allow(key, limit_per_min):
+        raise HTTPException(status_code=429, detail="too many requests; retry shortly")
 
 
 def _secret_guard(expected: str | None, header: str, label: str):
     def dependency(value: str | None = Header(default=None, alias=header)) -> None:
-        if expected and not hmac.compare_digest(value or "", expected):
+        if expected and not consteq(value or "", expected):
             raise HTTPException(status_code=401, detail=f"invalid or missing {header}")
 
     dependency.__name__ = f"require_{label}"
@@ -72,7 +64,7 @@ def build_admin_router(
         request: Request, x_admin_key: str | None = Header(default=None, alias="X-Admin-Key")
     ) -> None:
         """Accept the break-glass admin key, or an SSO session with role=admin."""
-        if admin_key and hmac.compare_digest(x_admin_key or "", admin_key):
+        if admin_key and consteq(x_admin_key or "", admin_key):
             return
         if auth is not None and cfg is not None and cfg.admin_sso:
             session = auth.session_from_request(request)
@@ -80,7 +72,16 @@ def build_admin_router(
                 auth.require_csrf(request, session)
                 return
         if not admin_key and (cfg is None or cfg.mode == "header"):
-            return  # development / trusted-network mode, documented in docs/OPS.md
+            client_host = request.client.host if request.client else ""
+            if insecure_header_allowed(cfg, client_host):
+                return  # loopback development or explicit insecure opt-in
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "admin key required: set SEATLAB_ADMIN_KEY, use SSO, or opt in "
+                    "with SEATLAB_ALLOW_INSECURE_HEADER=1 for loopback development"
+                ),
+            )
         raise HTTPException(
             status_code=401,
             detail="admin login required (X-Admin-Key or an SSO session with role=admin)",
@@ -212,19 +213,15 @@ def build_admin_router(
     @router.post("/reset-seats", dependencies=[Depends(guard)])
     @body
     def reset_seats(confirm: bool = False) -> dict[str, Any]:
-        active = [
-            r
-            for r in service.store.reservations(limit=10_000)
-            if r["status"] in ("reserved", "checked_in", "away")
-        ]
-        if active:
-            raise HTTPException(
-                status_code=409, detail="cannot reset seats with active reservations"
-            )
         if not confirm:
             raise HTTPException(status_code=400, detail="pass ?confirm=true to reset seat state")
-        service.store.reset_seats()
-        service._audit("admin", "seats.reset", {})
+        with service.store.transaction(immediate=True):
+            if service.store.has_active_reservations():
+                raise HTTPException(
+                    status_code=409, detail="cannot reset seats with active reservations"
+                )
+            service.store.reset_seats()
+            service._audit("admin", "seats.reset", {})
         return {"reset": True}
 
     return router
@@ -340,6 +337,7 @@ def build_app_router(
         header_id: str = Depends(student_header),
     ) -> dict[str, Any]:
         sid = who(body.student_id, header_id)
+        _check_rate(f"{sid}:away", rate_per_min)
         return service.away(res_id, sid, body.minutes)
 
     @router.post("/reservations/{res_id}/back", dependencies=[Depends(guard)])
@@ -350,6 +348,7 @@ def build_app_router(
         header_id: str = Depends(student_header),
     ) -> dict[str, Any]:
         sid = who(body.student_id, header_id)
+        _check_rate(f"{sid}:back", rate_per_min)
         return service.back(res_id, sid)
 
     @router.delete("/reservations/{res_id}", dependencies=[Depends(guard)])
@@ -360,6 +359,7 @@ def build_app_router(
         header_id: str = Depends(student_header),
     ) -> dict[str, Any]:
         sid = who(student_id, header_id)
+        _check_rate(f"{sid}:release", rate_per_min)
         return service.release(res_id, sid)
 
     @router.get("/me")
@@ -386,6 +386,7 @@ def build_app_router(
         header_id: str = Depends(student_header),
     ) -> dict[str, Any]:
         sid = who(body.student_id, header_id)
+        _check_rate(f"{sid}:waitlist_join", rate_per_min)
         return service.join_waitlist(sid, body.zone)
 
     @router.delete("/waitlist")
@@ -394,7 +395,9 @@ def build_app_router(
         zone: str | None = None,
         header_id: str = Depends(student_header),
     ) -> dict[str, Any]:
-        service.store.leave_waitlist(who(student_id, header_id), zone)
+        sid = who(student_id, header_id)
+        _check_rate(f"{sid}:waitlist_leave", rate_per_min)
+        service.store.leave_waitlist(sid, zone)
         return {"left": True}
 
     return router

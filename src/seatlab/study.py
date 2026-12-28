@@ -184,6 +184,8 @@ def validate_queueing(n: int = 200_000, seed: int = 9) -> list[dict[str, Any]]:
     Seats are servers, so the same check validates the "seat = server" mapping
     used by the main engine: identical rate units, identical queue discipline.
     """
+    if n < 1:
+        raise ValueError("n must be at least 1")
     cases = ((1, 0.50, 60.0), (6, 0.80, 69.0), (8, 0.85, 66.0), (20, 0.75, 60.0), (60, 0.90, 55.0))
     out = []
     for c, rho, service_min in cases:

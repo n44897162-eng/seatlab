@@ -10,14 +10,16 @@
 |---|---|---|
 | `SEATLAB_API_KEY` | 空 | 非空时仿真端点强制校验 `X-API-Key` |
 | `SEATLAB_CORS_ORIGINS` | `*` | 逗号分隔的来源白名单。生产环境应写具体域名 |
-| `SEATLAB_HOST` / `SEATLAB_PORT` | `0.0.0.0` / `8000` | 仅 compose 使用 |
+| `SEATLAB_HOST` / `SEATLAB_PORT` | `127.0.0.1` / `8000` | compose 默认只绑定回环地址；`seatlab serve` 默认监听 `127.0.0.1` |
 | `SEATLAB_DB` | `:memory:` | SQLite 路径/`sqlite:///...`，或 `postgresql://...` |
-| `SEATLAB_ADMIN_KEY` | 空 | 控制台应急密钥；SSO 模式下可留空 |
+| `SEATLAB_ADMIN_KEY` | 空 | 控制台应急密钥；SSO 模式下可留空；根目录 `docker-compose.yml` 要求显式设置 |
 | `SEATLAB_APP_KEY` | 空 | 自助机共享码；**SSO 浏览器端不要设置** |
 | `SEATLAB_AUTH_MODE` | `header` | `header` / `cas` / `oauth` |
 | `SEATLAB_PUBLIC_URL` | 空 | 对外基址；决定 SSO 回调与 Cookie Secure |
 | `SEATLAB_SESSION_SECRET` | 空 | CAS/OAuth 必填，签名登录 state |
 | `SEATLAB_ADMIN_IDS` | 空 | 馆员学号/工号，SSO 授权用 |
+| `SEATLAB_ALLOW_INSECURE_HEADER` | `0` | 仅回环开发用：允许 header 模式无 Admin Key 访问管理端；公网禁用 |
+| `SEATLAB_TRUST_FORWARDED_HEADERS` | `0` | 仅在受信任反向代理后信任 `X-Forwarded-Proto/Host`；优先配置 `SEATLAB_PUBLIC_URL` |
 
 完整清单（含 CAS/OAuth 端点与字段映射）见 [AUTH.md](AUTH.md)；`deploy/seatlab.env.example` 是可复制的模板。
 
@@ -26,10 +28,13 @@
 ## 1. Docker（推荐）
 
 ```bash
-docker compose up -d --build
+SEATLAB_ADMIN_KEY="$(python -c 'import secrets;print(secrets.token_urlsafe(32))')" \
+  docker compose up -d --build
 curl -s localhost:8000/healthz
 # {"status":"ok","version":"1.4.0","engine":"discrete-event","storage":"sqlite","schema_version":3,"auth_mode":"cas"}
 ```
+
+根目录 `docker-compose.yml` 不再提供默认 Admin Key，未设置 `SEATLAB_ADMIN_KEY` 时 Compose 会直接报错退出；端口默认只绑定 `127.0.0.1`，由本机 nginx 对外。
 
 镜像基于 `python:3.12-slim`，非 root 用户（uid 10002）运行，内置 `HEALTHCHECK`，不含编译工具链。
 
@@ -37,8 +42,9 @@ curl -s localhost:8000/healthz
 
 ```bash
 docker build -t seatlab:1.4.0 .
-docker run -d --name seatlab -p 8000:8000 \
+docker run -d --name seatlab -p 127.0.0.1:8000:8000 \
   -e SEATLAB_API_KEY=change-me \
+  -e SEATLAB_ADMIN_KEY=change-me-admin \
   -e SEATLAB_CORS_ORIGINS=https://lib.example.edu.cn \
   seatlab:1.4.0
 ```
@@ -85,10 +91,10 @@ sudo certbot --nginx -d seatlab.example.edu.cn   # 可选 TLS
 ## 4. 直接前台运行（调试）
 
 ```bash
-seatlab serve --host 0.0.0.0 --port 8000 --reload
+seatlab serve --host 127.0.0.1 --port 8000 --reload
 ```
 
-`--reload` 仅开发用；生产环境不要开。
+`--reload` 仅开发用；生产环境不要开。默认只监听 `127.0.0.1`；确需局域网直连时再显式传 `--host 0.0.0.0`，并同时配置 `SEATLAB_ADMIN_KEY` 或 SSO。
 
 ## 5. 验证部署
 

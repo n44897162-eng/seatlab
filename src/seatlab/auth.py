@@ -46,9 +46,16 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional [api] extra
+    httpx = None  # type: ignore[assignment]
 
+from .constants import consteq
 from .store import Store
+
+
+MAX_CAS_RESPONSE_BYTES = 512_000
 
 
 class AuthError(Exception):
@@ -60,12 +67,62 @@ class AuthError(Exception):
         self.detail = detail
 
 
+def _http_error_types() -> tuple[type[BaseException], ...]:
+    if httpx is not None:
+        return (httpx.HTTPError,)
+    return (OSError,)
+
+
+def is_loopback_client(host: str | None) -> bool:
+    """Return True for local/test clients that may use insecure dev mode."""
+    return (host or "") in {
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "localhost",
+        "testclient",
+    }
+
+
+def insecure_header_allowed(config: AuthConfig | None, client_host: str | None) -> bool:
+    """Whether header-mode admin routes may run without an admin key."""
+    if config is not None and config.allow_insecure_header:
+        return True
+    if config is None:
+        raw = os.getenv("SEATLAB_ALLOW_INSECURE_HEADER", "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+    return is_loopback_client(client_host)
+
+
+def resolve_public_base(
+    config: AuthConfig,
+    *,
+    request_base_url: str,
+    request_scheme: str,
+    forwarded_proto: str = "",
+    forwarded_host: str = "",
+) -> str:
+    """Resolve the public base URL without trusting spoofable proxy headers."""
+    if config.public_url:
+        return config.public_url.rstrip("/")
+    if config.trust_forwarded_headers:
+        proto = forwarded_proto.split(",")[0].strip().lower()
+        host = forwarded_host.split(",")[0].strip()
+        if host and not any(ch in host for ch in ("/", "@", "?", "#", "\\")):
+            scheme = proto if proto in ("http", "https") else request_scheme
+            return f"{scheme}://{host}".rstrip("/")
+    return request_base_url.rstrip("/")
+
+
 @dataclass(frozen=True)
 class AuthConfig:
     """Runtime configuration, read from the environment at process start."""
 
     mode: str = "header"
     trust_header: bool = True
+    allow_insecure_header: bool = False
+    trust_forwarded_headers: bool = False
     public_url: str = ""
     session_secret: str = ""
     session_ttl_hours: float = 12.0
@@ -161,6 +218,8 @@ class AuthConfig:
         return cls(
             mode=mode,
             trust_header=flag("SEATLAB_TRUST_HEADER", mode == "header"),
+            allow_insecure_header=flag("SEATLAB_ALLOW_INSECURE_HEADER", False),
+            trust_forwarded_headers=flag("SEATLAB_TRUST_FORWARDED_HEADERS", False),
             public_url=public_url,
             session_secret=secret,
             session_ttl_hours=float(text("SEATLAB_SESSION_TTL_H", "12") or 12),
@@ -195,6 +254,8 @@ class AuthConfig:
         return {
             "mode": self.mode,
             "trust_header": self.trust_header,
+            "allow_insecure_header": self.allow_insecure_header,
+            "trust_forwarded_headers": self.trust_forwarded_headers,
             "public_url": self.public_url,
             "cookie_secure": self.cookie_secure,
             "session_ttl_hours": self.session_ttl_hours,
@@ -289,8 +350,15 @@ class AuthService:
     ) -> None:
         self.config = config
         self.store = store
-        self._client = client or httpx.Client(timeout=8.0, follow_redirects=False)
+        self._client = client
         self._now = now or datetime.now
+
+    def _http(self) -> httpx.Client:
+        if self._client is None:
+            if httpx is None:
+                raise RuntimeError("httpx is required for CAS/OAuth flows (install seatlab[api])")
+            self._client = httpx.Client(timeout=8.0, follow_redirects=False)
+        return self._client
 
     # ------------------------------------------------------------------ login
     def login_target(self, public_base: str, next_path: str | None) -> tuple[str, str]:
@@ -341,13 +409,13 @@ class AuthService:
             cookie_state, next_b64, expires_s, sig = parts
             if not cookie_state or not expires_s.isdigit():
                 raise AuthError(400, "login state malformed")
-            if not hmac.compare_digest(state, cookie_state):
+            if not consteq(state, cookie_state):
                 raise AuthError(400, "login state mismatch")
             payload = f"{cookie_state}|{next_b64}|{expires_s}"
             expected = hmac.new(
                 self.config.session_secret.encode(), payload.encode(), hashlib.sha256
             ).hexdigest()
-            if not hmac.compare_digest(sig, expected):
+            if not consteq(sig, expected):
                 raise AuthError(400, "login state signature invalid")
             if int(expires_s) < int(time.time()):
                 raise AuthError(400, "login state expired; start again at /auth/login")
@@ -363,14 +431,28 @@ class AuthService:
             raise AuthError(400, "CAS ticket missing")
         params = {"service": service_url, "ticket": ticket}
         try:
-            response = self._client.get(self.config.cas_validate, params=params)
-        except httpx.HTTPError as exc:
+            with self._http().stream("GET", self.config.cas_validate, params=params) as response:
+                if response.status_code != 200:
+                    raise AuthError(502, f"CAS validation returned HTTP {response.status_code}")
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_CAS_RESPONSE_BYTES:
+                        raise AuthError(502, "CAS validation response too large")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+        except _http_error_types() as exc:
             raise AuthError(502, f"CAS validation endpoint unreachable: {exc}") from exc
-        if response.status_code != 200:
-            raise AuthError(502, f"CAS validation returned HTTP {response.status_code}")
-        body = response.text
-        if len(body) > 512_000:
-            raise AuthError(502, "CAS validation response too large")
+        upper = raw.upper()
+        if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+            raise AuthError(502, "CAS validation returned unsafe XML")
+        try:
+            body = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AuthError(502, "CAS validation returned invalid XML") from exc
         try:
             root = ET.fromstring(body)
         except ET.ParseError as exc:
@@ -424,8 +506,8 @@ class AuthService:
             "client_secret": self.config.oauth_client_secret,
         }
         try:
-            token_response = self._client.post(self.config.oauth_token, data=data)
-        except httpx.HTTPError as exc:
+            token_response = self._http().post(self.config.oauth_token, data=data)
+        except _http_error_types() as exc:
             raise AuthError(502, f"OAuth token endpoint unreachable: {exc}") from exc
         if token_response.status_code != 200:
             raise AuthError(401, "OAuth code exchange failed")
@@ -442,11 +524,11 @@ class AuthService:
                 raise AuthError(502, "SEATLAB_OAUTH_USERINFO is unset and the token had no claims")
         else:
             try:
-                info = self._client.get(
+                info = self._http().get(
                     self.config.oauth_userinfo,
                     headers={"Authorization": f"Bearer {access_token}"},
                 )
-            except httpx.HTTPError as exc:
+            except _http_error_types() as exc:
                 raise AuthError(502, f"OAuth userinfo endpoint unreachable: {exc}") from exc
             if info.status_code != 200:
                 raise AuthError(502, f"OAuth userinfo returned HTTP {info.status_code}")
@@ -563,7 +645,7 @@ class AuthService:
         if session.via == "bearer" or method not in {"POST", "PUT", "PATCH", "DELETE"}:
             return
         supplied = request.headers.get("X-CSRF-Token") or ""
-        if not supplied or not hmac.compare_digest(supplied, session.csrf):
+        if not supplied or not consteq(supplied, session.csrf):
             raise AuthError(403, "X-CSRF-Token missing or invalid")
 
     def logout(self, request: Any) -> bool:

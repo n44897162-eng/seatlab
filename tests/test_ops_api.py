@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from seatlab.api.app import create_app
+from seatlab.auth import AuthConfig
 
 ADMIN = {"X-Admin-Key": "adm"}
 APP = {"X-App-Key": "stu", "X-Student-ID": "20241001"}
@@ -127,7 +130,7 @@ def test_expired_reservation_is_reported_as_410(client: TestClient, clock: Clock
     assert late.json()["detail"].startswith("reservation is expired")
 
 
-def test_complaint_and_violation_workflow(client: TestClient) -> None:
+def test_complaint_and_violation_workflow(client: TestClient, clock: Clock) -> None:
     res = client.post(
         "/api/v1/app/reservations",
         headers={**APP, "X-Student-ID": "holder"},
@@ -139,22 +142,43 @@ def test_complaint_and_violation_workflow(client: TestClient) -> None:
         json={"student_id": "reporter", "seat_id": res["seat_id"], "note": "只有书"},
     )
     assert report.status_code == 200
-    assert report.json()["holder_flagged"] == "holder"
+    assert report.json()["holder_flagged"] is None
+    active = client.get("/api/v1/admin/reservations?active=true", headers=ADMIN).json()
+    assert active["reservations"][0]["id"] == res["id"]
     complaints = client.get("/api/v1/admin/complaints?status=open", headers=ADMIN).json()
     assert complaints["complaints"][0]["seat_id"] == res["seat_id"]
+    self_report = client.post(
+        "/api/v1/app/reports",
+        headers={**APP, "X-Student-ID": "holder"},
+        json={"student_id": "holder", "seat_id": res["seat_id"], "note": "自己"},
+    )
+    assert self_report.status_code == 422
     resolved = client.post(
         f"/api/v1/admin/complaints/{complaints['complaints'][0]['id']}/resolve",
         headers=ADMIN,
-        json={"note": "已清理"},
+        json={"note": "已核实"},
     )
     assert resolved.status_code == 200
+    released = client.post(
+        f"/api/v1/admin/reservations/{res['id']}/release", headers=ADMIN
+    )
+    assert released.status_code == 200
+    late = client.post(
+        "/api/v1/app/reservations",
+        headers={**APP, "X-Student-ID": "late"},
+        json={"student_id": "late", "zone": "B"},
+    ).json()
+    clock.advance(16)
+    client.get("/api/v1/app/availability")
     violations = client.get("/api/v1/admin/violations", headers=ADMIN).json()["violations"]
+    assert violations and violations[0]["student_id"] == "late"
     waived = client.post(
         f"/api/v1/admin/violations/{violations[0]['id']}/waive",
         headers=ADMIN,
         json={"note": "申诉通过"},
     )
     assert waived.status_code == 200 and waived.json()["waived"] is True
+    assert late["status"] == "reserved"
 
 
 def test_export_and_import(client: TestClient) -> None:
@@ -260,3 +284,173 @@ def test_venue_zone_change_is_rejected_while_active(client: TestClient) -> None:
         json={"zones": [{"key": "A", "name": "Only", "share": 1.0}]},
     )
     assert accepted.status_code == 200
+
+
+class RemoteClientMiddleware:
+    def __init__(self, app, host: str = "10.0.0.5") -> None:
+        self.app = app
+        self.host = host
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope)
+            scope["client"] = (self.host, 12345)
+        await self.app(scope, receive, send)
+
+
+def test_header_admin_requires_key_or_opt_in_on_non_loopback() -> None:
+    with patch.dict(os.environ, {}, clear=True):
+        app = create_app(admin_key=None)
+        remote = TestClient(RemoteClientMiddleware(app))
+        assert remote.get("/api/v1/admin/dashboard").status_code == 401
+        local = TestClient(RemoteClientMiddleware(app, host="127.0.0.1"))
+        assert local.get("/api/v1/admin/dashboard").status_code == 200
+        opted = TestClient(
+            RemoteClientMiddleware(
+                create_app(
+                    admin_key=None,
+                    auth_config=AuthConfig(mode="header", allow_insecure_header=True),
+                )
+            )
+        )
+        assert opted.get("/api/v1/admin/dashboard").status_code == 200
+
+
+def test_app_writes_are_rate_limited(clock: Clock) -> None:
+    from seatlab.api import ops
+
+    ops._RATE.clear()
+    try:
+        with patch.dict(os.environ, {"SEATLAB_APP_RATE": "1"}, clear=True):
+            app = create_app(admin_key="adm", app_key="stu", now=clock)
+        tc = TestClient(app)
+        headers = {"X-App-Key": "stu", "X-Student-ID": "20241001"}
+        res = tc.post("/api/v1/app/reservations", headers=headers, json={"zone": "A"}).json()
+        assert (
+            tc.post("/api/v1/app/reservations", headers=headers, json={"zone": "A"}).status_code
+            == 429
+        )
+        assert (
+            tc.post(
+                f"/api/v1/app/reservations/{res['id']}/checkin",
+                headers=headers,
+                json={"code": res["code"]},
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.post(
+                f"/api/v1/app/reservations/{res['id']}/checkin",
+                headers=headers,
+                json={"code": res["code"]},
+            ).status_code
+            == 429
+        )
+        assert (
+            tc.post(
+                f"/api/v1/app/reservations/{res['id']}/away",
+                headers=headers,
+                json={"minutes": 15},
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.post(
+                f"/api/v1/app/reservations/{res['id']}/away",
+                headers=headers,
+                json={"minutes": 15},
+            ).status_code
+            == 429
+        )
+        assert (
+            tc.post(
+                f"/api/v1/app/reservations/{res['id']}/back", headers=headers, json={}
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.post(
+                f"/api/v1/app/reservations/{res['id']}/back", headers=headers, json={}
+            ).status_code
+            == 429
+        )
+        assert (
+            tc.delete(
+                f"/api/v1/app/reservations/{res['id']}?student_id=20241001", headers=headers
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.delete(
+                f"/api/v1/app/reservations/{res['id']}?student_id=20241001", headers=headers
+            ).status_code
+            == 429
+        )
+        assert (
+            tc.post("/api/v1/app/waitlist", headers=headers, json={"zone": "B"}).status_code
+            == 200
+        )
+        assert (
+            tc.post("/api/v1/app/waitlist", headers=headers, json={"zone": "B"}).status_code
+            == 429
+        )
+        assert (
+            tc.delete(
+                "/api/v1/app/waitlist?student_id=20241001&zone=B", headers=headers
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.delete(
+                "/api/v1/app/waitlist?student_id=20241001&zone=B", headers=headers
+            ).status_code
+            == 429
+        )
+    finally:
+        ops._RATE.clear()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"bogus": 1},
+        {"release": "abc"},
+        {"staff_patrol": "yes"},
+        {"release": 0},
+        {"credit_effect": 2},
+    ],
+)
+def test_policy_activation_rejects_bad_overrides_over_http(
+    client: TestClient, overrides: dict
+) -> None:
+    response = client.post(
+        "/api/v1/admin/policies/activate",
+        headers=ADMIN,
+        json={"key": "fcfs", "overrides": overrides},
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "venue",
+    [
+        {"reservation_grace_min": -5},
+        {"away_limit_min": 0},
+        {"credit_threshold": 0},
+        {"policy_overrides": None},
+        {"policy_overrides": {"bogus": 1}},
+        {"zones": "not-a-list"},
+    ],
+)
+def test_import_config_rejects_bad_venue_fields_over_http(
+    client: TestClient, venue: dict
+) -> None:
+    response = client.post("/api/v1/admin/import", headers=ADMIN, json={"venue": venue})
+    assert response.status_code == 422
+
+
+def test_reset_seats_rejects_active_reservations(client: TestClient) -> None:
+    res = client.post("/api/v1/app/reservations", headers=APP, json={"zone": "A"}).json()
+    assert client.post("/api/v1/admin/reset-seats?confirm=true", headers=ADMIN).status_code == 409
+    client.post(f"/api/v1/admin/reservations/{res['id']}/release", headers=ADMIN)
+    assert client.post("/api/v1/admin/reset-seats?confirm=true", headers=ADMIN).status_code == 200

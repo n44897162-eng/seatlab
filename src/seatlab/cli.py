@@ -6,7 +6,7 @@
     seatlab pricing   --days 16
     seatlab validate
     seatlab study     --out results.json
-    seatlab serve     --host 0.0.0.0 --port 8000
+    seatlab serve     --host 127.0.0.1 --port 8000
 
 Every command prints JSON by default so it composes with ``jq``; ``--table``
 gives a compact human view for the two most-used commands.
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from datetime import datetime
@@ -51,7 +52,10 @@ def _params(args: argparse.Namespace) -> Params:
 
 def _demand(args: argparse.Namespace) -> float:
     if args.demand is not None:
-        return args.demand
+        demand = float(args.demand)
+        if not math.isfinite(demand) or not 0.3 <= demand <= 3.0:
+            raise ValueError("demand must be within [0.3, 3.0]")
+        return demand
     return presets()[args.preset]["demand_scale"]
 
 
@@ -146,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--csv", default=None, help="write the grid as CSV to this path")
 
     p_serve = sub.add_parser("serve", help="run the HTTP API")
-    p_serve.add_argument("--host", default="0.0.0.0")
+    p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("--workers", type=int, default=1)
     p_serve.add_argument("--reload", action="store_true")
@@ -444,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-    except ValueError as exc:
+    except (ValueError, OverflowError, ZeroDivisionError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

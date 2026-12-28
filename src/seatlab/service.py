@@ -20,22 +20,84 @@ minutes instead of sleeping.
 from __future__ import annotations
 
 import copy
-import hmac
 import json
 import math
 import re
 import secrets
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .constants import DAY_MINUTES, consteq
 from .engine import run
-from .model import POLICY_DESCRIPTIONS, PRESET_POLICIES, Params, Policy, resolve_policy
+from .model import (
+    POLICY_DESCRIPTIONS,
+    PRESET_POLICIES,
+    Params,
+    Policy,
+    resolve_policy,
+    validate_policy_overrides,
+)
 from .store import DEFAULT_VENUE, ConflictError, Store
 from .study import sweep
 
 POINTS = {"no_show": 1, "away_overrun": 2, "reported_hoarding": 2}
+VENUE_FIELDS = frozenset(DEFAULT_VENUE)
+
+
+@lru_cache(maxsize=256)
+def _preview_run(params: Params, policy: Policy, demand: float, days: int) -> dict[str, Any]:
+    result = run(params, policy, demand, days)
+    return {k: v for k, v in result.items() if k not in ("study", "values")}
+
+
+@lru_cache(maxsize=64)
+def _cached_sweep(
+    params: Params,
+    policy: Policy,
+    caps: tuple[int, ...],
+    demands: tuple[float, ...],
+    days: int,
+) -> dict[str, Any]:
+    return sweep(params, policy, caps=caps, demands=demands, days=days)
+
+
+def _require_int(venue: dict[str, Any], field: str, lo: int, hi: int) -> int:
+    value = venue.get(field)
+    if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        else:
+            raise OpsError(422, f"{field} must be an integer")
+    if not lo <= value <= hi:
+        raise OpsError(422, f"{field} must be within [{lo}, {hi}]")
+    return value
+
+
+def _require_float(
+    venue: dict[str, Any], field: str, lo: float, hi: float, *, strict_lo: bool = False
+) -> float:
+    value = venue.get(field)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OpsError(422, f"{field} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise OpsError(422, f"{field} must be finite")
+    if strict_lo:
+        if not lo < number <= hi:
+            raise OpsError(422, f"{field} must be within ({lo}, {hi}]")
+    elif not lo <= number <= hi:
+        raise OpsError(422, f"{field} must be within [{lo}, {hi}]")
+    return number
+
+
+def _validate_policy_overrides(key: str, overrides: Any) -> dict[str, Any]:
+    try:
+        return validate_policy_overrides(key, overrides)
+    except ValueError as exc:
+        raise OpsError(422, str(exc)) from exc
 
 
 class OpsError(Exception):
@@ -100,9 +162,10 @@ class OpsService:
 
     # ------------------------------------------------------------- inventory
     def ensure_seats(self) -> None:
-        venue = self.store.get_venue()
-        if not self.store.seats():
-            self._build_seats(venue)
+        with self.store.transaction(immediate=True):
+            venue = self.store.get_venue()
+            if not self.store.seats():
+                self._build_seats(venue)
 
     def _build_seats(self, venue: dict[str, Any]) -> None:
         counts = _split_capacity(int(venue["cap"]), venue["zones"])
@@ -129,67 +192,106 @@ class OpsService:
         return venue
 
     def update_venue(self, patch: dict[str, Any]) -> dict[str, Any]:
-        venue = self.store.get_venue()
-        new = copy.deepcopy(venue)
-        new.update(patch)
-        self._validate_venue(new)
-        layout_change = new["cap"] != venue["cap"] or new["zones"] != venue["zones"]
-        if layout_change and self.store.active_reservations_all(limit=10_000):
-            raise OpsError(
-                409,
-                "cannot change seat count or zones while reservations are active; close the hall first",
-            )
-        self.store.set_venue(new)
-        if layout_change:
-            self.store.reset_seats()
-            self._build_seats(new)
-        self._audit("admin", "venue.update", patch)
-        return self.venue()
+        if not isinstance(patch, dict):
+            raise OpsError(422, "venue patch must be an object")
+        unknown = sorted(set(patch) - VENUE_FIELDS)
+        if unknown:
+            raise OpsError(422, f"unknown venue fields: {', '.join(unknown)}")
+        self._expire(self.now())
+        with self.store.transaction(immediate=True):
+            venue = self.store.get_venue()
+            new = copy.deepcopy(venue)
+            new.update(patch)
+            self._validate_venue(new)
+            layout_change = new["cap"] != venue["cap"] or new["zones"] != venue["zones"]
+            if layout_change and self.store.has_active_reservations():
+                raise OpsError(
+                    409,
+                    "cannot change seat count or zones while reservations are active; close the hall first",
+                )
+            self.store.set_venue(new)
+            if layout_change:
+                self.store.reset_seats()
+                self._build_seats(new)
+            self._audit("admin", "venue.update", patch)
+            return self.venue()
 
     @staticmethod
     def _validate_venue(venue: dict[str, Any]) -> None:
-        if not 10 <= int(venue["cap"]) <= 5000:
-            raise OpsError(422, "cap must be within [10, 5000]")
-        if not 0 <= int(venue["open_minute"]) < int(venue["close_minute"]) <= 1440:
+        if not isinstance(venue, dict):
+            raise OpsError(422, "venue must be an object")
+        unknown = sorted(set(venue) - VENUE_FIELDS)
+        if unknown:
+            raise OpsError(422, f"unknown venue fields: {', '.join(unknown)}")
+        name = venue.get("name")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise OpsError(422, "name must be a string of 1-80 characters")
+        _require_int(venue, "cap", 10, 5000)
+        open_minute = _require_int(venue, "open_minute", 0, 1439)
+        close_minute = _require_int(venue, "close_minute", 1, 1440)
+        if not open_minute < close_minute:
             raise OpsError(422, "open/close minutes are inconsistent")
-        keys = [z["key"] for z in venue["zones"]]
-        if not keys or len(set(keys)) != len(keys):
-            raise OpsError(422, "zones need unique keys")
-        for zone in venue["zones"]:
-            key = str(zone.get("key", ""))
-            name = str(zone.get("name", ""))
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,8}", key):
+        zones = venue.get("zones")
+        if not isinstance(zones, list) or not zones:
+            raise OpsError(422, "zones must be a non-empty list")
+        keys: list[str] = []
+        for zone in zones:
+            if not isinstance(zone, dict):
+                raise OpsError(422, "each zone must be an object")
+            key = zone.get("key")
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,8}", key):
                 raise OpsError(422, f"invalid zone key: {key!r} (1-8 letters, digits, _ or -)")
-            if not 1 <= len(name.strip()) <= 40:
+            keys.append(key)
+            zname = zone.get("name")
+            if not isinstance(zname, str) or not 1 <= len(zname.strip()) <= 40:
                 raise OpsError(422, f"zone {key!r} needs a name of 1-40 characters")
-            try:
-                share = float(zone.get("share", 0))
-            except (TypeError, ValueError) as exc:
-                raise OpsError(422, f"zone {key!r} share must be a number") from exc
-            if not 0 < share <= 1:
+            share = zone.get("share")
+            if (
+                isinstance(share, bool)
+                or not isinstance(share, (int, float))
+                or not math.isfinite(float(share))
+            ):
+                raise OpsError(422, f"zone {key!r} share must be a number")
+            if not 0 < float(share) <= 1:
                 raise OpsError(422, f"zone {key!r} share must be within (0, 1]")
-        if venue["policy_key"] not in PRESET_POLICIES:
-            raise OpsError(422, f"unknown policy: {venue['policy_key']}")
-        if not 1 <= int(venue["max_active_reservations"]) <= 5:
-            raise OpsError(422, "max_active_reservations must be within [1, 5]")
-        if not 30 <= int(venue["max_reservation_minutes"]) <= 720:
-            raise OpsError(422, "max_reservation_minutes must be within [30, 720]")
-        if not 1 <= int(venue["credit_window_days"]) <= 365:
-            raise OpsError(422, "credit_window_days must be within [1, 365]")
+        if len(set(keys)) != len(keys):
+            raise OpsError(422, "zones need unique keys")
+        policy_key = venue.get("policy_key")
+        if not isinstance(policy_key, str) or policy_key not in PRESET_POLICIES:
+            raise OpsError(422, f"unknown policy: {policy_key}")
+        _validate_policy_overrides(policy_key, venue.get("policy_overrides", {}))
+        _require_int(venue, "reservation_grace_min", 1, 120)
+        _require_int(venue, "away_limit_min", 5, 240)
+        _require_int(venue, "max_active_reservations", 1, 5)
+        _require_int(venue, "max_reservation_minutes", 30, 720)
+        _require_int(venue, "credit_threshold", 1, 20)
+        _require_int(venue, "credit_block_days", 0, 60)
+        _require_int(venue, "credit_window_days", 1, 365)
+        _require_float(venue, "demand_scale", 0.0, 3.0, strict_lo=True)
+        mean_present_h = _require_float(venue, "mean_present_h", 0.5, 13.0)
+        open_window = min(DAY_MINUTES, max(60, close_minute - open_minute))
+        if mean_present_h * 60 >= open_window:
+            raise OpsError(422, "mean_present_h must be shorter than the opening window")
+        _require_int(venue, "seed", 0, 2**32 - 1)
 
     def policy(self) -> Policy:
         venue = self.store.get_venue()
-        return resolve_policy(venue["policy_key"], **venue.get("policy_overrides", {}))
+        try:
+            return resolve_policy(venue["policy_key"], **venue.get("policy_overrides", {}))
+        except (TypeError, ValueError) as exc:
+            raise OpsError(422, f"invalid policy configuration: {exc}") from exc
 
     def activate_policy(self, key: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-        if key not in PRESET_POLICIES:
+        if not isinstance(key, str) or key not in PRESET_POLICIES:
             raise OpsError(422, f"unknown policy: {key}")
-        policy = resolve_policy(key, **(overrides or {}))
-        venue = self.store.get_venue()
-        venue["policy_key"] = key
-        venue["policy_overrides"] = overrides or {}
-        self.store.set_venue(venue)
-        self._audit("admin", "policy.activate", {"key": key, "policy": policy.to_dict()})
+        cleaned = _validate_policy_overrides(key, {} if overrides is None else overrides)
+        policy = resolve_policy(key, **cleaned)
+        with self.store.transaction(immediate=True):
+            venue = self.store.get_venue()
+            venue["policy_key"] = key
+            venue["policy_overrides"] = cleaned
+            self.store.set_venue(venue)
+            self._audit("admin", "policy.activate", {"key": key, "policy": policy.to_dict()})
         return {"key": key, "policy": policy.to_dict()}
 
     # ------------------------------------------------------------- expiration
@@ -214,7 +316,19 @@ class OpsService:
                 if _is_open(due, venue):
                     self._violate(res["student_id"], res["id"], "no_show", due, "check-in window missed")
             elif res["status"] == "away":
-                due = _parse(res["away_until"])
+                expires_at = _parse(res["expires_at"])
+                if expires_at <= now:
+                    if not self.store.claim_reservation(
+                        res["id"],
+                        "away",
+                        "released",
+                        released_at=_iso(expires_at),
+                        reason="session_end",
+                    ):
+                        continue
+                    self._free(res["seat_id"], res["id"])
+                    continue
+                due = _parse(res["away_until"]) if res["away_until"] else expires_at
                 if not self.store.claim_reservation(
                     res["id"], "away", "released", released_at=_iso(due), reason="away_timeout"
                 ):
@@ -242,7 +356,7 @@ class OpsService:
         venue = venue or self.store.get_venue()
         if not force and _is_open(now, venue):
             return 0
-        active = self.store.active_reservations_all(limit=10_000)
+        active = self.store.active_reservations_all(limit=None)
         if not active:
             return 0
         close_at = now if force else (
@@ -264,9 +378,10 @@ class OpsService:
 
     def close_venue(self) -> dict[str, Any]:
         """Administrator action: end all active reservations now."""
-        count = self._close_out(self.now(), force=True)
-        if count:
-            self._audit("admin", "venue.close.manual", {"reservations": count})
+        with self.store.transaction(immediate=True):
+            count = self._close_out(self.now(), force=True)
+            if count:
+                self._audit("admin", "venue.close.manual", {"reservations": count})
         return {"closed": count}
 
     def _free(self, seat_id: int, reservation_id: int | None = None) -> None:
@@ -355,85 +470,97 @@ class OpsService:
         now = self.now()
         self._expire(now)
         self._assert_student_ok(student_id)
-        venue = self.store.get_venue()
-        if not _is_open(now, venue):
-            opens = _opening_time(now, venue)
-            raise OpsError(409, f"venue is closed; it opens at {opens.strftime('%H:%M')}")
-        close_at = _closing_time(now, venue)
-        remaining = int((close_at - now).total_seconds() // 60)
-        if remaining < 30:
-            raise OpsError(409, "fewer than 30 minutes remain before closing")
-        zones = {z["key"]: z for z in venue["zones"]}
-        if zone is not None and zone not in zones:
-            raise OpsError(422, f"unknown zone: {zone}")
-        limit = int(venue["max_active_reservations"])
-        if len(self.store.active_reservations(student_id)) >= limit:
-            raise OpsError(409, f"at most {limit} active reservations per student")
+        waitlist_error: OpsError | None = None
+        result: dict[str, Any] = {}
+        with self.store.transaction(immediate=True):
+            venue = self.store.get_venue()
+            if not _is_open(now, venue):
+                opens = _opening_time(now, venue)
+                raise OpsError(409, f"venue is closed; it opens at {opens.strftime('%H:%M')}")
+            close_at = _closing_time(now, venue)
+            remaining = int((close_at - now).total_seconds() // 60)
+            if remaining < 30:
+                raise OpsError(409, "fewer than 30 minutes remain before closing")
+            zones = {z["key"]: z for z in venue["zones"]}
+            if zone is not None and zone not in zones:
+                raise OpsError(422, f"unknown zone: {zone}")
+            limit = int(venue["max_active_reservations"])
+            if len(self.store.active_reservations(student_id)) >= limit:
+                raise OpsError(409, f"at most {limit} active reservations per student")
 
-        requested = int(minutes or venue["max_reservation_minutes"])
-        maximum = int(venue["max_reservation_minutes"])
-        if not 30 <= requested <= maximum:
-            raise OpsError(422, f"minutes must be within [30, {maximum}]")
-        # Never create a session that runs past closing. The client is told what
-        # it actually got through ``requested_minutes`` and ``clamped``.
-        minutes = min(requested, maximum, remaining)
-        clamped = minutes != requested
+            requested = int(minutes or venue["max_reservation_minutes"])
+            maximum = int(venue["max_reservation_minutes"])
+            if not 30 <= requested <= maximum:
+                raise OpsError(422, f"minutes must be within [30, {maximum}]")
+            # Never create a session that runs past closing. The client is told what
+            # it actually got through ``requested_minutes`` and ``clamped``.
+            minutes = min(requested, maximum, remaining)
+            clamped = minutes != requested
 
-        if seat_id is not None:
-            seats = [s for s in self.store.seats() if s["id"] == int(seat_id)]
-            if not seats:
-                raise OpsError(404, f"seat {seat_id} does not exist")
-            if seats[0]["status"] != "free":
-                raise OpsError(409, f"seat {seat_id} is not free")
-            chosen = seats[0]
-        else:
-            free = self.store.free_seat_ids(zone)
-            if not free:
-                queue = self.store.join_waitlist(
-                    student_id, zone or venue["zones"][0]["key"], _iso(now)
+            chosen: dict[str, Any] | None = None
+            if seat_id is not None:
+                seats = [s for s in self.store.seats() if s["id"] == int(seat_id)]
+                if not seats:
+                    raise OpsError(404, f"seat {seat_id} does not exist")
+                if seats[0]["status"] != "free":
+                    raise OpsError(409, f"seat {seat_id} is not free")
+                chosen = seats[0]
+            else:
+                free = self.store.free_seat_ids(zone)
+                if not free:
+                    wait_zone = zone or venue["zones"][0]["key"]
+                    queue = self.store.join_waitlist(student_id, wait_zone, _iso(now))
+                    position = (
+                        1
+                        + [w["id"] for w in self.store.waitlist(zone=wait_zone)].index(queue)
+                    )
+                    waitlist_error = OpsError(
+                        409, f"no free seat in this zone; waitlist position {position}"
+                    )
+                else:
+                    chosen = next(s for s in self.store.seats() if s["id"] == free[0])
+
+            if waitlist_error is None:
+                assert chosen is not None
+                code = f"{secrets.randbelow(10_000):04d}"
+                grace = int(venue["reservation_grace_min"])
+                row = {
+                    "student_id": student_id,
+                    "seat_id": int(chosen["id"]),
+                    "zone": chosen["zone"],
+                    "code": code,
+                    "status": "reserved",
+                    "created_at": _iso(now),
+                    "expires_at": _iso(now + timedelta(minutes=grace)),
+                    "minutes": minutes,
+                }
+                try:
+                    res_id = self.store.insert_reservation(row)
+                except ConflictError as exc:
+                    raise OpsError(
+                        409, "seat was taken by another student; pick another seat"
+                    ) from exc
+                if not self.store.claim_seat(int(chosen["id"]), res_id):
+                    raise OpsError(409, "seat was taken by another student; pick another seat")
+                self.store.leave_waitlist(student_id, chosen["zone"])
+                self._audit(
+                    student_id, "reservation.create", {"id": res_id, "seat": chosen["id"]}
                 )
-                position = 1 + [
-                    w["id"] for w in self.store.waitlist(zone=zone or venue["zones"][0]["key"])
-                ].index(queue)
-                raise OpsError(409, f"no free seat in this zone; waitlist position {position}")
-            chosen = next(s for s in self.store.seats() if s["id"] == free[0])
-
-        code = f"{secrets.randbelow(10_000):04d}"
-        grace = int(venue["reservation_grace_min"])
-        row = {
-            "student_id": student_id,
-            "seat_id": int(chosen["id"]),
-            "zone": chosen["zone"],
-            "code": code,
-            "status": "reserved",
-            "created_at": _iso(now),
-            "expires_at": _iso(now + timedelta(minutes=grace)),
-            "minutes": minutes,
-        }
-        try:
-            res_id = self.store.insert_reservation(row)
-        except ConflictError as exc:
-            raise OpsError(409, "seat was taken by another student; pick another seat") from exc
-        if not self.store.claim_seat(int(chosen["id"]), res_id):
-            # The seat row no longer points at a free seat (stale UI or a manual reset);
-            # undo our reservation so the database stays consistent.
-            self.store.claim_reservation(res_id, "reserved", "released", reason="lost_race")
-            raise OpsError(409, "seat was taken by another student; pick another seat")
-        self.store.leave_waitlist(student_id, chosen["zone"])
-        self._audit(student_id, "reservation.create", {"id": res_id, "seat": chosen["id"]})
-        result = self.store.reservation(res_id) or {}
-        result["seat_label"] = chosen["label"]
-        result["checkin_deadline"] = row["expires_at"]
-        result["requested_minutes"] = requested
-        result["clamped"] = clamped
-        result["close_at"] = _iso(close_at)
+                result = self.store.reservation(res_id) or {}
+                result["seat_label"] = chosen["label"]
+                result["checkin_deadline"] = row["expires_at"]
+                result["requested_minutes"] = requested
+                result["clamped"] = clamped
+                result["close_at"] = _iso(close_at)
+        if waitlist_error is not None:
+            raise waitlist_error
         return result
 
     def _own(self, res_id: int, student_id: str) -> dict[str, Any]:
         res = self.store.reservation(res_id)
         if not res:
             raise OpsError(404, f"reservation {res_id} does not exist")
-        if not hmac.compare_digest(str(res["student_id"]), str(student_id)):
+        if not consteq(str(res["student_id"]), str(student_id)):
             raise OpsError(403, "reservation belongs to another student")
         return res
 
@@ -443,7 +570,7 @@ class OpsService:
         res = self._own(res_id, student_id)
         if res["status"] != "reserved":
             raise OpsError(409, f"reservation is {res['status']}")
-        if not hmac.compare_digest(str(res["code"]), str(code)):
+        if not consteq(str(res["code"]), str(code)):
             raise OpsError(403, "wrong check-in code")
         if _parse(res["expires_at"]) <= now:
             raise OpsError(410, "check-in window has closed")
@@ -452,18 +579,19 @@ class OpsService:
         minutes = int((end - now).total_seconds() // 60)
         if minutes <= 0:
             raise OpsError(409, "venue is closing; the seat cannot be checked in now")
-        if not self.store.claim_reservation(
-            res_id,
-            "reserved",
-            "checked_in",
-            checked_in_at=_iso(now),
-            expires_at=_iso(end),
-            away_until=None,
-            minutes=minutes,
-        ):
-            raise OpsError(409, "reservation was already processed")
-        self.store.occupy_seat(int(res["seat_id"]), res_id, "occupied")
-        self._audit(student_id, "reservation.checkin", {"id": res_id})
+        with self.store.transaction(immediate=True):
+            if not self.store.claim_reservation(
+                res_id,
+                "reserved",
+                "checked_in",
+                checked_in_at=_iso(now),
+                expires_at=_iso(end),
+                away_until=None,
+                minutes=minutes,
+            ):
+                raise OpsError(409, "reservation was already processed")
+            self.store.occupy_seat(int(res["seat_id"]), res_id, "occupied")
+            self._audit(student_id, "reservation.checkin", {"id": res_id})
         out = self.store.reservation(res_id) or {}
         out["seat_label"] = self._label(int(res["seat_id"]))
         return out
@@ -474,17 +602,24 @@ class OpsService:
         res = self._own(res_id, student_id)
         if res["status"] != "checked_in":
             raise OpsError(409, f"reservation is {res['status']}")
-        limit = int(self.store.get_venue()["away_limit_min"])
+        venue = self.store.get_venue()
+        limit = int(venue["away_limit_min"])
         if not 1 <= int(minutes) <= limit:
             raise OpsError(422, f"minutes must be within [1, {limit}]")
-        close_at = _closing_time(now, self.store.get_venue())
-        until = min(now + timedelta(minutes=int(minutes)), close_at)
+        close_at = _closing_time(now, venue)
+        session_end = _parse(res["expires_at"])
+        if session_end <= now:
+            raise OpsError(410, "session has ended; the seat cannot go away now")
+        until = min(now + timedelta(minutes=int(minutes)), close_at, session_end)
         if until <= now:
             raise OpsError(409, "venue is closing; the seat cannot go away now")
-        if not self.store.claim_reservation(res_id, "checked_in", "away", away_until=_iso(until)):
-            raise OpsError(409, "reservation was already processed")
-        self.store.occupy_seat(int(res["seat_id"]), res_id, "away")
-        self._audit(student_id, "reservation.away", {"id": res_id, "minutes": minutes})
+        with self.store.transaction(immediate=True):
+            if not self.store.claim_reservation(
+                res_id, "checked_in", "away", away_until=_iso(until)
+            ):
+                raise OpsError(409, "reservation was already processed")
+            self.store.occupy_seat(int(res["seat_id"]), res_id, "away")
+            self._audit(student_id, "reservation.away", {"id": res_id, "minutes": minutes})
         out = self.store.reservation(res_id) or {}
         out["seat_label"] = self._label(int(res["seat_id"]))
         return out
@@ -494,13 +629,21 @@ class OpsService:
         self._expire(now)
         res = self._own(res_id, student_id)
         if res["status"] != "away":
+            if res["status"] == "released" and res.get("reason") in (
+                "away_timeout",
+                "session_end",
+            ):
+                raise OpsError(410, "away window has closed; seat was reclaimed")
             raise OpsError(409, f"reservation is {res['status']}")
+        if _parse(res["expires_at"]) <= now:
+            raise OpsError(410, "session has ended; seat was reclaimed")
         if res["away_until"] and _parse(res["away_until"]) <= now:
             raise OpsError(410, "away window has closed; seat was reclaimed")
-        if not self.store.claim_reservation(res_id, "away", "checked_in", away_until=None):
-            raise OpsError(409, "reservation was already processed")
-        self.store.occupy_seat(int(res["seat_id"]), res_id, "occupied")
-        self._audit(student_id, "reservation.back", {"id": res_id})
+        with self.store.transaction(immediate=True):
+            if not self.store.claim_reservation(res_id, "away", "checked_in", away_until=None):
+                raise OpsError(409, "reservation was already processed")
+            self.store.occupy_seat(int(res["seat_id"]), res_id, "occupied")
+            self._audit(student_id, "reservation.back", {"id": res_id})
         out = self.store.reservation(res_id) or {}
         out["seat_label"] = self._label(int(res["seat_id"]))
         return out
@@ -511,12 +654,13 @@ class OpsService:
         res = self._own(res_id, student_id)
         if res["status"] not in ("reserved", "checked_in", "away"):
             raise OpsError(409, f"reservation is {res['status']}")
-        if not self.store.claim_reservation(
-            res_id, res["status"], "released", released_at=_iso(now), reason=reason
-        ):
-            raise OpsError(409, "reservation was already processed")
-        self._free(int(res["seat_id"]), res_id)
-        self._audit(student_id, "reservation.release", {"id": res_id, "reason": reason})
+        with self.store.transaction(immediate=True):
+            if not self.store.claim_reservation(
+                res_id, res["status"], "released", released_at=_iso(now), reason=reason
+            ):
+                raise OpsError(409, "reservation was already processed")
+            self._free(int(res["seat_id"]), res_id)
+            self._audit(student_id, "reservation.release", {"id": res_id, "reason": reason})
         return {"id": res_id, "status": "released"}
 
     # ------------------------------------------------------------------ query
@@ -575,10 +719,11 @@ class OpsService:
         if zone not in {z["key"] for z in venue["zones"]}:
             raise OpsError(422, f"unknown zone: {zone}")
         self._assert_student_ok(student_id)
-        entry = self.store.join_waitlist(student_id, zone, _iso(now))
-        queue = self.store.waitlist(zone=zone)
-        position = [w["id"] for w in queue].index(entry) + 1
-        self._audit(student_id, "waitlist.join", {"zone": zone, "position": position})
+        with self.store.transaction(immediate=True):
+            entry = self.store.join_waitlist(student_id, zone, _iso(now))
+            queue = self.store.waitlist(zone=zone)
+            position = [w["id"] for w in queue].index(entry) + 1
+            self._audit(student_id, "waitlist.join", {"zone": zone, "position": position})
         return {"id": entry, "zone": zone, "position": position}
 
     # ----------------------------------------------------------------- reports
@@ -590,42 +735,28 @@ class OpsService:
             raise OpsError(404, f"seat {seat_id} does not exist")
         if not note.strip():
             raise OpsError(422, "note must not be empty")
-        complaint_id = self.store.add_complaint(
-            {
-                "student_id": student_id,
-                "seat_id": int(seat_id),
-                "note": note.strip(),
-                "created_at": _iso(now),
-            }
-        )
-        punished = None
-        if seat["status"] == "reserved" and seat["reservation_id"]:
+        holder_id = None
+        if seat["reservation_id"]:
             res = self.store.reservation(int(seat["reservation_id"]))
-            if res and res["status"] == "reserved":
-                if not self.store.claim_reservation(
-                    int(res["id"]), "reserved", "expired", released_at=_iso(now), reason="reported"
-                ):
-                    return {
-                        "complaint_id": complaint_id,
-                        "seat_id": int(seat_id),
-                        "status": "open",
-                        "holder_flagged": None,
-                    }
-                self._free(int(seat_id), int(res["id"]))
-                self._violate(
-                    res["student_id"],
-                    int(res["id"]),
-                    "reported_hoarding",
-                    now,
-                    "reported before check-in",
-                )
-                punished = res["student_id"]
-        self._audit(student_id, "seat.report", {"seat": seat_id, "complaint": complaint_id})
+            if res and res["status"] in ("reserved", "checked_in", "away"):
+                holder_id = str(res["student_id"])
+        if holder_id is not None and consteq(holder_id, str(student_id)):
+            raise OpsError(422, "cannot report your own reservation")
+        with self.store.transaction(immediate=True):
+            complaint_id = self.store.add_complaint(
+                {
+                    "student_id": student_id,
+                    "seat_id": int(seat_id),
+                    "note": note.strip(),
+                    "created_at": _iso(now),
+                }
+            )
+            self._audit(student_id, "seat.report", {"seat": seat_id, "complaint": complaint_id})
         return {
             "complaint_id": complaint_id,
             "seat_id": int(seat_id),
             "status": "open",
-            "holder_flagged": punished,
+            "holder_flagged": None,
         }
 
     # -------------------------------------------------------------------- admin
@@ -639,20 +770,27 @@ class OpsService:
             counts[seat["status"]] = counts.get(seat["status"], 0) + 1
         total = len(seats) or 1
         today = now.date().isoformat()
-        reservations = self.store.reservations(limit=10_000)
-        today_res = [r for r in reservations if r["created_at"][:10] == today]
+        today_res = self.store.reservations_since(today + "T00:00:00")
         checked_in = [r for r in today_res if r["checked_in_at"]]
         no_show = [r for r in today_res if r["status"] == "expired" and not r["checked_in_at"]]
 
+        open_window = int(venue["close_minute"]) - int(venue["open_minute"])
         params = Params(
             days=1,
             cap=int(venue["cap"]),
             mean_present_h=float(venue["mean_present_h"]),
             seed=int(venue["seed"]),
+            open_minutes=min(DAY_MINUTES, max(60, open_window)),
         )
         demand = float(venue["demand_scale"])
-        active = run(params, self.policy(), demand, 1)
-        base = run(params, PRESET_POLICIES["fcfs"], demand, 1)
+        active = _preview_run(params, self.policy(), demand, 1)
+        base = _preview_run(params, PRESET_POLICIES["fcfs"], demand, 1)
+        base_welfare = float(base["welfare_day"])
+        delta_pct = (
+            round((float(active["welfare_day"]) - base_welfare) / abs(base_welfare) * 100, 2)
+            if abs(base_welfare) >= 1e-9
+            else None
+        )
         live_occupied = counts.get("occupied", 0) + counts.get("away", 0)
         return {
             "at": _iso(now),
@@ -685,7 +823,7 @@ class OpsService:
                 "wait": round(active["wait"], 2),
                 "welfare_day": round(active["welfare_day"], 1),
                 "baseline_fcfs_welfare_day": round(base["welfare_day"], 1),
-                "delta_pct": round((active["welfare_day"] / base["welfare_day"] - 1) * 100, 2),
+                "delta_pct": delta_pct,
             },
         }
 
@@ -695,13 +833,21 @@ class OpsService:
         venue = self.store.get_venue()
         base_cap = int(venue["cap"])
         caps = caps or sorted({max(10, base_cap - 100), base_cap, base_cap + 100})
+        open_window = int(venue["close_minute"]) - int(venue["open_minute"])
         params = Params(
             days=days,
             cap=base_cap,
             mean_present_h=float(venue["mean_present_h"]),
             seed=int(venue["seed"]),
+            open_minutes=min(DAY_MINUTES, max(60, open_window)),
         )
-        return sweep(params, self.policy(), caps=caps, demands=demands, days=days)
+        return _cached_sweep(
+            params,
+            self.policy(),
+            tuple(int(c) for c in caps),
+            tuple(float(d) for d in demands),
+            days,
+        )
 
     def complaints(self, status: str | None = None) -> list[dict[str, Any]]:
         return self.store.complaints(status=status)
@@ -709,8 +855,9 @@ class OpsService:
     def resolve_complaint(self, complaint_id: int, note: str = "") -> dict[str, Any]:
         if not any(c["id"] == complaint_id for c in self.store.complaints(limit=10_000)):
             raise OpsError(404, f"complaint {complaint_id} does not exist")
-        self.store.resolve_complaint(complaint_id, _iso(self.now()))
-        self._audit("admin", "complaint.resolve", {"id": complaint_id, "note": note})
+        with self.store.transaction(immediate=True):
+            self.store.resolve_complaint(complaint_id, _iso(self.now()))
+            self._audit("admin", "complaint.resolve", {"id": complaint_id, "note": note})
         return {"id": complaint_id, "status": "resolved"}
 
     def violations(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -719,8 +866,9 @@ class OpsService:
     def waive(self, violation_id: int, note: str = "") -> dict[str, Any]:
         if not any(v["id"] == violation_id for v in self.store.violations(limit=10_000)):
             raise OpsError(404, f"violation {violation_id} does not exist")
-        self.store.waive_violation(violation_id)
-        self._audit("admin", "violation.waive", {"id": violation_id, "note": note})
+        with self.store.transaction(immediate=True):
+            self.store.waive_violation(violation_id)
+            self._audit("admin", "violation.waive", {"id": violation_id, "note": note})
         return {"id": violation_id, "waived": True}
 
     def announcements(self, active_only: bool = True) -> list[dict[str, Any]]:
@@ -729,14 +877,16 @@ class OpsService:
     def announce(self, title: str, body: str) -> dict[str, Any]:
         if not title.strip() or not body.strip():
             raise OpsError(422, "title and body must not be empty")
-        ann_id = self.store.add_announcement(title.strip(), body.strip(), _iso(self.now()))
-        self._audit("admin", "announcement.create", {"id": ann_id})
+        with self.store.transaction(immediate=True):
+            ann_id = self.store.add_announcement(title.strip(), body.strip(), _iso(self.now()))
+            self._audit("admin", "announcement.create", {"id": ann_id})
         return {"id": ann_id, "title": title, "body": body, "active": True}
 
     def deactivate_announcement(self, announcement_id: int) -> dict[str, Any]:
-        if not self.store.deactivate_announcement(int(announcement_id)):
-            raise OpsError(404, "announcement is missing or already inactive")
-        self._audit("admin", "announcement.deactivate", {"id": announcement_id})
+        with self.store.transaction(immediate=True):
+            if not self.store.deactivate_announcement(int(announcement_id)):
+                raise OpsError(404, "announcement is missing or already inactive")
+            self._audit("admin", "announcement.deactivate", {"id": announcement_id})
         return {"id": int(announcement_id), "active": False}
 
     def audit(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -746,21 +896,28 @@ class OpsService:
         return self.store.export()
 
     def import_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise OpsError(422, "payload must be an object")
         venue = payload.get("venue")
         if not isinstance(venue, dict):
             raise OpsError(422, "payload must contain a 'venue' object")
-        new = {**DEFAULT_VENUE, **venue}
-        self._validate_venue(new)
-        old = self.store.get_venue()
-        layout_change = new["cap"] != old["cap"] or new["zones"] != old["zones"]
-        if layout_change and self.store.active_reservations_all(limit=10_000):
-            raise OpsError(409, "cannot import a new layout while reservations are active")
-        self.store.set_venue(new)
-        if layout_change:
-            self.store.reset_seats()
-            self._build_seats(self.store.get_venue())
-        self._audit("admin", "config.import", {"keys": sorted(payload.keys())})
-        return self.venue()
+        unknown = sorted(set(venue) - VENUE_FIELDS)
+        if unknown:
+            raise OpsError(422, f"unknown venue fields: {', '.join(unknown)}")
+        self._expire(self.now())
+        with self.store.transaction(immediate=True):
+            old = self.store.get_venue()
+            new = {**DEFAULT_VENUE, **venue}
+            self._validate_venue(new)
+            layout_change = new["cap"] != old["cap"] or new["zones"] != old["zones"]
+            if layout_change and self.store.has_active_reservations():
+                raise OpsError(409, "cannot import a new layout while reservations are active")
+            self.store.set_venue(new)
+            if layout_change:
+                self.store.reset_seats()
+                self._build_seats(new)
+            self._audit("admin", "config.import", {"keys": sorted(payload.keys())})
+            return self.venue()
 
     def active_reservations(self, limit: int = 200) -> list[dict[str, Any]]:
         """Active reservations with human-readable seat labels for the console."""
@@ -779,12 +936,13 @@ class OpsService:
         if res["status"] not in ("reserved", "checked_in", "away"):
             raise OpsError(409, f"reservation is {res['status']}")
         now = self.now()
-        if not self.store.claim_reservation(
-            int(reservation_id), res["status"], "released", released_at=_iso(now), reason=reason
-        ):
-            raise OpsError(409, "reservation was already processed")
-        self._free(int(res["seat_id"]), int(reservation_id))
-        self._audit("admin", "reservation.force_release", {"id": int(reservation_id)})
+        with self.store.transaction(immediate=True):
+            if not self.store.claim_reservation(
+                int(reservation_id), res["status"], "released", released_at=_iso(now), reason=reason
+            ):
+                raise OpsError(409, "reservation was already processed")
+            self._free(int(res["seat_id"]), int(reservation_id))
+            self._audit("admin", "reservation.force_release", {"id": int(reservation_id)})
         return {"id": int(reservation_id), "status": "released"}
 
     # ------------------------------------------------------------------- misc

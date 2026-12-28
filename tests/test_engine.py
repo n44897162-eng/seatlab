@@ -7,7 +7,7 @@ import random
 import pytest
 
 from seatlab.engine import gini, run, simulate_day
-from seatlab.model import Params, resolve_policy
+from seatlab.model import Params, Policy, resolve_policy
 
 POLICIES = ["fcfs", "t30", "t15", "smart", "patrol", "res", "mix", "credit", "price"]
 
@@ -134,3 +134,27 @@ def test_regression_snapshot_exam_fcfs() -> None:
     assert result["empty_share"] == pytest.approx(0.0883, abs=2e-3)
     assert result["held_h"] == pytest.approx(526.64, rel=2e-3)
     assert result["wait"] == pytest.approx(3.461, abs=0.3)
+
+
+def test_waiting_students_keep_realized_study_time() -> None:
+    """Students still queued at closing keep the study time they already did."""
+    params = Params(cap=20, open_minutes=720, patience_min=180, days=1, seed=1)
+    day = simulate_day(params, resolve_policy("fcfs"), random.Random(params.seed), 3.0, audit=True)
+    assert day["audit_errors"] == []
+    assert day["value_study"] == pytest.approx(748.85, rel=1e-3)
+    assert sum(day["study"]) == pytest.approx(215.65, rel=1e-3)
+    assert sum(1 for value in day["study"] if value == 0.0) == 63
+
+
+def test_ghost_booking_expires_near_closing_time() -> None:
+    """A booking whose check-in deadline passes closing must still expire."""
+    params = Params(
+        cap=10, open_minutes=60, visits_per_seat=0.05, mean_present_h=0.5, days=1, seed=4
+    )
+    policy = Policy(
+        key="res", reserve_share=1.0, planner_share=1.0, no_show=1.0, checkin=15
+    )
+    day = simulate_day(params, policy, random.Random(params.seed), 1.0, audit=True)
+    assert day["audit_errors"] == []
+    assert day["ghost_waste"] == 1.0
+    assert day["booked_h"] <= 1.0
