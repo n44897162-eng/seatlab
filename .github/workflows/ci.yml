@@ -69,8 +69,8 @@ jobs:
           /tmp/clean/bin/seatlab --version
           /tmp/clean/bin/seatlab simulate --days 2 --cap 120 --policy fcfs > /tmp/out.json
           /tmp/clean/bin/python -c "import json;print(json.load(open('/tmp/out.json'))['served_rate'])"
-          /tmp/clean/bin/python -c "import seatlab,importlib.resources as r; \
-            p=importlib.resources.files('seatlab')/'static'/'index.html';print(p.is_file())"
+          /tmp/clean/bin/python -c "import importlib.resources as r, seatlab; \
+            p=r.files('seatlab')/'static'/'index.html';print(p.is_file())"
 
       - uses: actions/upload-artifact@v4
         with:
