@@ -102,7 +102,7 @@ def test_consteq_handles_non_ascii() -> None:
     assert consteq("密码", "密码") is True
     assert consteq("密码", "e") is False
     assert consteq("abc", "abc") is True
-    assert consteq("密码", "密码".encode("utf-8")) is True
+    assert consteq("密码", "密码".encode()) is True
 
 
 def test_verify_state_and_csrf_reject_non_ascii_without_typeerror() -> None:

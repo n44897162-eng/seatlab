@@ -54,7 +54,6 @@ except ImportError:  # pragma: no cover - optional [api] extra
 from .constants import consteq
 from .store import Store
 
-
 MAX_CAS_RESPONSE_BYTES = 512_000
 
 

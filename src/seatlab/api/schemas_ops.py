@@ -40,7 +40,7 @@ class PolicyActivateIn(BaseModel):
     overrides: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def _validate_overrides(self) -> "PolicyActivateIn":
+    def _validate_overrides(self) -> PolicyActivateIn:
         if self.key in PRESET_POLICIES:
             validate_policy_overrides(self.key, self.overrides)
         return self
