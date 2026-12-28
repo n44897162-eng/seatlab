@@ -402,9 +402,9 @@ def test_forwarded_headers_are_ignored_unless_trusted(tmp_path):
         headers={"X-Forwarded-Host": "lib.example.edu", "X-Forwarded-Proto": "https"},
     )
     assert response2.status_code == 302
-    assert "service=https%3A%2F%2Flib.example.edu%2Fauth%2Fcallback" in response2.headers[
-        "location"
-    ]
+    assert (
+        "service=https%3A%2F%2Flib.example.edu%2Fauth%2Fcallback" in response2.headers["location"]
+    )
 
 
 def test_non_ascii_state_is_rejected_cleanly(tmp_path):

@@ -238,7 +238,7 @@ def test_metrics_bounds_and_escapes_path_labels(client: TestClient) -> None:
     client.get("/api/v1/meta")
     client.get("/does-not-exist-1")
     client.get("/does-not-exist-2")
-    client.get('/bad%22%7D%0Aseatlab_fake%7Bpath%3D%22x')
+    client.get("/bad%22%7D%0Aseatlab_fake%7Bpath%3D%22x")
     body = client.get("/metrics").text
     assert 'seatlab_requests_by_path{path="/api/v1/meta"}' in body
     assert 'seatlab_requests_by_path{path="<other>"}' in body

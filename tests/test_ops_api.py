@@ -159,9 +159,7 @@ def test_complaint_and_violation_workflow(client: TestClient, clock: Clock) -> N
         json={"note": "已核实"},
     )
     assert resolved.status_code == 200
-    released = client.post(
-        f"/api/v1/admin/reservations/{res['id']}/release", headers=ADMIN
-    )
+    released = client.post(f"/api/v1/admin/reservations/{res['id']}/release", headers=ADMIN)
     assert released.status_code == 200
     late = client.post(
         "/api/v1/app/reservations",
@@ -234,19 +232,18 @@ def test_admin_can_list_and_force_release_active_reservations(client: TestClient
     created = client.post(
         "/api/v1/app/reservations", headers=APP, json={"zone": "A", "minutes": 120}
     ).json()
-    listing = client.get(
-        "/api/v1/admin/reservations?active=true&limit=50", headers=ADMIN
-    ).json()["reservations"]
+    listing = client.get("/api/v1/admin/reservations?active=true&limit=50", headers=ADMIN).json()[
+        "reservations"
+    ]
     assert len(listing) == 1
     assert listing[0]["id"] == created["id"]
     assert listing[0]["seat_label"].startswith("A-")
-    released = client.post(
-        f"/api/v1/admin/reservations/{created['id']}/release", headers=ADMIN
-    )
+    released = client.post(f"/api/v1/admin/reservations/{created['id']}/release", headers=ADMIN)
     assert released.status_code == 200
-    assert client.get("/api/v1/admin/reservations?active=true", headers=ADMIN).json()[
-        "reservations"
-    ] == []
+    assert (
+        client.get("/api/v1/admin/reservations?active=true", headers=ADMIN).json()["reservations"]
+        == []
+    )
 
 
 def test_admin_close_requires_confirmation_and_releases_everything(client: TestClient) -> None:
@@ -387,12 +384,10 @@ def test_app_writes_are_rate_limited(clock: Clock) -> None:
             == 429
         )
         assert (
-            tc.post("/api/v1/app/waitlist", headers=headers, json={"zone": "B"}).status_code
-            == 200
+            tc.post("/api/v1/app/waitlist", headers=headers, json={"zone": "B"}).status_code == 200
         )
         assert (
-            tc.post("/api/v1/app/waitlist", headers=headers, json={"zone": "B"}).status_code
-            == 429
+            tc.post("/api/v1/app/waitlist", headers=headers, json={"zone": "B"}).status_code == 429
         )
         assert (
             tc.delete(
@@ -442,9 +437,7 @@ def test_policy_activation_rejects_bad_overrides_over_http(
         {"zones": "not-a-list"},
     ],
 )
-def test_import_config_rejects_bad_venue_fields_over_http(
-    client: TestClient, venue: dict
-) -> None:
+def test_import_config_rejects_bad_venue_fields_over_http(client: TestClient, venue: dict) -> None:
     response = client.post("/api/v1/admin/import", headers=ADMIN, json={"venue": venue})
     assert response.status_code == 422
 

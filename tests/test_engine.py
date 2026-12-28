@@ -151,9 +151,7 @@ def test_ghost_booking_expires_near_closing_time() -> None:
     params = Params(
         cap=10, open_minutes=60, visits_per_seat=0.05, mean_present_h=0.5, days=1, seed=4
     )
-    policy = Policy(
-        key="res", reserve_share=1.0, planner_share=1.0, no_show=1.0, checkin=15
-    )
+    policy = Policy(key="res", reserve_share=1.0, planner_share=1.0, no_show=1.0, checkin=15)
     day = simulate_day(params, policy, random.Random(params.seed), 1.0, audit=True)
     assert day["audit_errors"] == []
     assert day["ghost_waste"] == 1.0

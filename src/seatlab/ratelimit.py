@@ -30,10 +30,7 @@ class RateLimiter:
         self._last_sweep = 0.0
 
     def _prune(self, now: float) -> None:
-        if (
-            now - self._last_sweep < self.sweep_interval
-            and len(self._buckets) <= self.max_keys
-        ):
+        if now - self._last_sweep < self.sweep_interval and len(self._buckets) <= self.max_keys:
             return
         self._last_sweep = now
         stale = [
