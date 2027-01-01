@@ -55,10 +55,6 @@
 |---|---|
 | ![admin](docs/assets/admin.jpg) | ![app](docs/assets/app.jpg) |
 
-| 统一认证后的学生端（多预约卡） | 统一认证后的控制台 |
-|---|---|
-| ![sso student](docs/assets/sso-student.jpg) | ![sso admin](docs/assets/sso-admin.jpg) |
-
 > 表中的数字由本仓库的引擎生成，可用 `seatlab study` 一键重算。`/lab` 页面里的交互曲线来自同一模型的浏览器内核，用于教学演示；`/design` 页面把滑杆直接接到真实 API，改参数即出真结果。
 
 ---
@@ -162,6 +158,7 @@ seatlab/
 │   ├── cli.py            # 16 个子命令
 │   ├── store.py          # SQLite / PostgreSQL 双后端、唯一约束、会话表
 │   ├── service.py        # 预约状态机、信用分、工单、候补、审计
+│   ├── service_helpers.py # 场馆校验、时间窗口、策略预览缓存等内部辅助
 │   ├── auth.py           # CAS/OAuth、签名 state、会话、CSRF
 │   ├── api/              # FastAPI 工厂、双端路由、pydantic schema、SSO 回调
 │   └── static/           # 概览页、浏览器实验室、策略设计器、控制台、学生端
@@ -172,20 +169,6 @@ seatlab/
 ├── Dockerfile
 └── .github/workflows/ci.yml
 ```
-
-## 上传前改名（1 分钟）
-
-仓库里的 `OWNER` 是占位符，指向你自己的 GitHub：
-
-```bash
-grep -rln "github.com/OWNER/seatlab" . | xargs sed -i 's|github.com/OWNER/seatlab|github.com/<你的用户名>/seatlab|g'
-```
-
-涉及 `pyproject.toml`、`README.md`、`CITATION.cff`、`docs/DEPLOY.md`、`deploy/`、`src/seatlab/api/app.py`。
-包名 `seatlab` 已在 PyPI 之外独立；若要发布到 PyPI，请改成你自己的前缀。
-
-完整的建仓、推送标签、发布 Release、开 GitHub Pages 与上线前检查清单见
-[`docs/GITHUB.md`](docs/GITHUB.md)。
 
 ## 双端上线（1.4.0）
 
