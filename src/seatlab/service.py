@@ -21,132 +21,56 @@ from __future__ import annotations
 
 import copy
 import json
-import math
-import re
 import secrets
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .constants import DAY_MINUTES, consteq
+from .constants import consteq
 from .engine import run
-from .model import (
-    POLICY_DESCRIPTIONS,
-    PRESET_POLICIES,
-    Params,
-    Policy,
-    resolve_policy,
-    validate_policy_overrides,
+from .model import POLICY_DESCRIPTIONS, PRESET_POLICIES, Policy, resolve_policy
+from .service_helpers import (
+    POINTS,
+    VENUE_FIELDS,
+    OpsError,
+    at_minute,
+    build_seat_records,
+    closing_time,
+    is_open,
+    iso_timestamp,
+    last_closing_time,
+    make_preview_cache,
+    make_sweep_cache,
+    minutes_until_close,
+    opening_time,
+    parse_timestamp,
+    require_float,
+    require_int,
+    split_capacity,
+    summarize_preview,
+    validate_policy_overrides_ops,
+    validate_venue,
+    validate_venue_keys,
+    venue_simulation_params,
 )
 from .store import DEFAULT_VENUE, ConflictError, Store
 from .study import sweep
 
-POINTS = {"no_show": 1, "away_overrun": 2, "reported_hoarding": 2}
-VENUE_FIELDS = frozenset(DEFAULT_VENUE)
+# Backward-compatible internal aliases retained for existing callers/tests.
+_at_minute = at_minute
+_closing_time = closing_time
+_is_open = is_open
+_iso = iso_timestamp
+_opening_time = opening_time
+_parse = parse_timestamp
+_require_float = require_float
+_require_int = require_int
+_split_capacity = split_capacity
+_validate_policy_overrides = validate_policy_overrides_ops
 
-
-@lru_cache(maxsize=256)
-def _preview_run(params: Params, policy: Policy, demand: float, days: int) -> dict[str, Any]:
-    result = run(params, policy, demand, days)
-    return {k: v for k, v in result.items() if k not in ("study", "values")}
-
-
-@lru_cache(maxsize=64)
-def _cached_sweep(
-    params: Params,
-    policy: Policy,
-    caps: tuple[int, ...],
-    demands: tuple[float, ...],
-    days: int,
-) -> dict[str, Any]:
-    return sweep(params, policy, caps=caps, demands=demands, days=days)
-
-
-def _require_int(venue: dict[str, Any], field: str, lo: int, hi: int) -> int:
-    value = venue.get(field)
-    if isinstance(value, bool) or not isinstance(value, int):
-        if isinstance(value, float) and value.is_integer():
-            value = int(value)
-        else:
-            raise OpsError(422, f"{field} must be an integer")
-    if not lo <= value <= hi:
-        raise OpsError(422, f"{field} must be within [{lo}, {hi}]")
-    return value
-
-
-def _require_float(
-    venue: dict[str, Any], field: str, lo: float, hi: float, *, strict_lo: bool = False
-) -> float:
-    value = venue.get(field)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise OpsError(422, f"{field} must be a number")
-    number = float(value)
-    if not math.isfinite(number):
-        raise OpsError(422, f"{field} must be finite")
-    if strict_lo:
-        if not lo < number <= hi:
-            raise OpsError(422, f"{field} must be within ({lo}, {hi}]")
-    elif not lo <= number <= hi:
-        raise OpsError(422, f"{field} must be within [{lo}, {hi}]")
-    return number
-
-
-def _validate_policy_overrides(key: str, overrides: Any) -> dict[str, Any]:
-    try:
-        return validate_policy_overrides(key, overrides)
-    except ValueError as exc:
-        raise OpsError(422, str(exc)) from exc
-
-
-class OpsError(Exception):
-    """An expected, user-facing failure with an HTTP status."""
-
-    def __init__(self, status: int, detail: str) -> None:
-        super().__init__(detail)
-        self.status = status
-        self.detail = detail
-
-
-def _iso(dt: datetime) -> str:
-    return dt.replace(microsecond=0).isoformat()
-
-
-def _parse(value: str) -> datetime:
-    return datetime.fromisoformat(value)
-
-
-def _at_minute(day: datetime, minute: int) -> datetime:
-    """Midnight of ``day`` plus ``minute``; supports close_minute=1440."""
-    midnight = day.replace(hour=0, minute=0, second=0, microsecond=0)
-    return midnight + timedelta(minutes=minute)
-
-
-def _is_open(day: datetime, venue: dict[str, Any]) -> bool:
-    minute = day.hour * 60 + day.minute
-    return int(venue["open_minute"]) <= minute < int(venue["close_minute"])
-
-
-def _closing_time(day: datetime, venue: dict[str, Any]) -> datetime:
-    return _at_minute(day, int(venue["close_minute"]))
-
-
-def _opening_time(day: datetime, venue: dict[str, Any]) -> datetime:
-    return _at_minute(day, int(venue["open_minute"]))
-
-
-def _split_capacity(cap: int, zones: list[dict[str, Any]]) -> list[int]:
-    """Largest-remainder split so zone counts always add up to ``cap``."""
-    shares = [float(z.get("share", 0)) for z in zones]
-    total = sum(shares) or 1.0
-    raw = [cap * s / total for s in shares]
-    base = [int(math.floor(x)) for x in raw]
-    rest = cap - sum(base)
-    order = sorted(range(len(raw)), key=lambda i: raw[i] - base[i], reverse=True)
-    for i in range(rest):
-        base[order[i % len(order)]] += 1
-    return base
+_preview_run = make_preview_cache(lambda: run)
+_cached_sweep = make_sweep_cache(lambda: sweep)
 
 
 class OpsService:
@@ -167,20 +91,7 @@ class OpsService:
                 self._build_seats(venue)
 
     def _build_seats(self, venue: dict[str, Any]) -> None:
-        counts = _split_capacity(int(venue["cap"]), venue["zones"])
-        seats = []
-        sid = 1
-        for zone, count in zip(venue["zones"], counts, strict=True):
-            for n in range(1, count + 1):
-                seats.append(
-                    {
-                        "id": sid,
-                        "label": f"{zone['key']}-{n:03d}",
-                        "zone": zone["key"],
-                    }
-                )
-                sid += 1
-        self.store.replace_seats(seats)
+        self.store.replace_seats(build_seat_records(venue))
 
     def venue(self) -> dict[str, Any]:
         venue = self.store.get_venue()
@@ -191,11 +102,7 @@ class OpsService:
         return venue
 
     def update_venue(self, patch: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(patch, dict):
-            raise OpsError(422, "venue patch must be an object")
-        unknown = sorted(set(patch) - VENUE_FIELDS)
-        if unknown:
-            raise OpsError(422, f"unknown venue fields: {', '.join(unknown)}")
+        validate_venue_keys(patch, object_error="venue patch must be an object")
         self._expire(self.now())
         with self.store.transaction(immediate=True):
             venue = self.store.get_venue()
@@ -217,61 +124,7 @@ class OpsService:
 
     @staticmethod
     def _validate_venue(venue: dict[str, Any]) -> None:
-        if not isinstance(venue, dict):
-            raise OpsError(422, "venue must be an object")
-        unknown = sorted(set(venue) - VENUE_FIELDS)
-        if unknown:
-            raise OpsError(422, f"unknown venue fields: {', '.join(unknown)}")
-        name = venue.get("name")
-        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
-            raise OpsError(422, "name must be a string of 1-80 characters")
-        _require_int(venue, "cap", 10, 5000)
-        open_minute = _require_int(venue, "open_minute", 0, 1439)
-        close_minute = _require_int(venue, "close_minute", 1, 1440)
-        if not open_minute < close_minute:
-            raise OpsError(422, "open/close minutes are inconsistent")
-        zones = venue.get("zones")
-        if not isinstance(zones, list) or not zones:
-            raise OpsError(422, "zones must be a non-empty list")
-        keys: list[str] = []
-        for zone in zones:
-            if not isinstance(zone, dict):
-                raise OpsError(422, "each zone must be an object")
-            key = zone.get("key")
-            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,8}", key):
-                raise OpsError(422, f"invalid zone key: {key!r} (1-8 letters, digits, _ or -)")
-            keys.append(key)
-            zname = zone.get("name")
-            if not isinstance(zname, str) or not 1 <= len(zname.strip()) <= 40:
-                raise OpsError(422, f"zone {key!r} needs a name of 1-40 characters")
-            share = zone.get("share")
-            if (
-                isinstance(share, bool)
-                or not isinstance(share, (int, float))
-                or not math.isfinite(float(share))
-            ):
-                raise OpsError(422, f"zone {key!r} share must be a number")
-            if not 0 < float(share) <= 1:
-                raise OpsError(422, f"zone {key!r} share must be within (0, 1]")
-        if len(set(keys)) != len(keys):
-            raise OpsError(422, "zones need unique keys")
-        policy_key = venue.get("policy_key")
-        if not isinstance(policy_key, str) or policy_key not in PRESET_POLICIES:
-            raise OpsError(422, f"unknown policy: {policy_key}")
-        _validate_policy_overrides(policy_key, venue.get("policy_overrides", {}))
-        _require_int(venue, "reservation_grace_min", 1, 120)
-        _require_int(venue, "away_limit_min", 5, 240)
-        _require_int(venue, "max_active_reservations", 1, 5)
-        _require_int(venue, "max_reservation_minutes", 30, 720)
-        _require_int(venue, "credit_threshold", 1, 20)
-        _require_int(venue, "credit_block_days", 0, 60)
-        _require_int(venue, "credit_window_days", 1, 365)
-        _require_float(venue, "demand_scale", 0.0, 3.0, strict_lo=True)
-        mean_present_h = _require_float(venue, "mean_present_h", 0.5, 13.0)
-        open_window = min(DAY_MINUTES, max(60, close_minute - open_minute))
-        if mean_present_h * 60 >= open_window:
-            raise OpsError(422, "mean_present_h must be shorter than the opening window")
-        _require_int(venue, "seed", 0, 2**32 - 1)
+        validate_venue(venue)
 
     def policy(self) -> Policy:
         venue = self.store.get_venue()
@@ -360,15 +213,7 @@ class OpsService:
         active = self.store.active_reservations_all(limit=None)
         if not active:
             return 0
-        close_at = (
-            now
-            if force
-            else (
-                _closing_time(now, venue)
-                if now.hour * 60 + now.minute >= int(venue["close_minute"])
-                else _closing_time(now - timedelta(days=1), venue)
-            )
-        )
+        close_at = now if force else last_closing_time(now, venue)
         closed = 0
         for res in active:
             target = "expired" if res["status"] == "reserved" else "released"
@@ -684,12 +529,8 @@ class OpsService:
         now = self.now()
         self._expire(now)
         venue = self.store.get_venue()
-        open_now = (
-            int(venue["open_minute"]) <= now.hour * 60 + now.minute < int(venue["close_minute"])
-        )
-        minutes_to_close = (
-            max(0, int(venue["close_minute"]) - (now.hour * 60 + now.minute)) if open_now else 0
-        )
+        open_now = _is_open(now, venue)
+        minutes_to_close = minutes_until_close(now, venue)
         seats = self.store.seats()
         zones = []
         for zone in venue["zones"]:
@@ -775,23 +616,10 @@ class OpsService:
         checked_in = [r for r in today_res if r["checked_in_at"]]
         no_show = [r for r in today_res if r["status"] == "expired" and not r["checked_in_at"]]
 
-        open_window = int(venue["close_minute"]) - int(venue["open_minute"])
-        params = Params(
-            days=1,
-            cap=int(venue["cap"]),
-            mean_present_h=float(venue["mean_present_h"]),
-            seed=int(venue["seed"]),
-            open_minutes=min(DAY_MINUTES, max(60, open_window)),
-        )
+        params = venue_simulation_params(venue, days=1)
         demand = float(venue["demand_scale"])
         active = _preview_run(params, self.policy(), demand, 1)
         base = _preview_run(params, PRESET_POLICIES["fcfs"], demand, 1)
-        base_welfare = float(base["welfare_day"])
-        delta_pct = (
-            round((float(active["welfare_day"]) - base_welfare) / abs(base_welfare) * 100, 2)
-            if abs(base_welfare) >= 1e-9
-            else None
-        )
         live_occupied = counts.get("occupied", 0) + counts.get("away", 0)
         return {
             "at": _iso(now),
@@ -804,9 +632,7 @@ class OpsService:
                     k: counts.get(k, 0) for k in ("free", "reserved", "occupied", "away")
                 },
                 "occupancy_rate": round(live_occupied / total, 4),
-                "open": int(venue["open_minute"])
-                <= now.hour * 60 + now.minute
-                < int(venue["close_minute"]),
+                "open": _is_open(now, venue),
             },
             "today": {
                 "reservations": len(today_res),
@@ -817,15 +643,7 @@ class OpsService:
                 "open_complaints": len(self.store.complaints(status="open", limit=500)),
                 "waiting": len(self.store.waitlist()),
             },
-            "preview": {
-                "policy": active["key"],
-                "served_rate": round(active["served_rate"], 4),
-                "empty_share": round(active["empty_share"], 4),
-                "wait": round(active["wait"], 2),
-                "welfare_day": round(active["welfare_day"], 1),
-                "baseline_fcfs_welfare_day": round(base["welfare_day"], 1),
-                "delta_pct": delta_pct,
-            },
+            "preview": summarize_preview(active, base),
         }
 
     def plan(
@@ -834,14 +652,7 @@ class OpsService:
         venue = self.store.get_venue()
         base_cap = int(venue["cap"])
         caps = caps or sorted({max(10, base_cap - 100), base_cap, base_cap + 100})
-        open_window = int(venue["close_minute"]) - int(venue["open_minute"])
-        params = Params(
-            days=days,
-            cap=base_cap,
-            mean_present_h=float(venue["mean_present_h"]),
-            seed=int(venue["seed"]),
-            open_minutes=min(DAY_MINUTES, max(60, open_window)),
-        )
+        params = venue_simulation_params(venue, days=days)
         return _cached_sweep(
             params,
             self.policy(),
@@ -900,11 +711,7 @@ class OpsService:
         if not isinstance(payload, dict):
             raise OpsError(422, "payload must be an object")
         venue = payload.get("venue")
-        if not isinstance(venue, dict):
-            raise OpsError(422, "payload must contain a 'venue' object")
-        unknown = sorted(set(venue) - VENUE_FIELDS)
-        if unknown:
-            raise OpsError(422, f"unknown venue fields: {', '.join(unknown)}")
+        validate_venue_keys(venue, object_error="payload must contain a 'venue' object")
         self._expire(self.now())
         with self.store.transaction(immediate=True):
             old = self.store.get_venue()
