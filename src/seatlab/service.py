@@ -57,6 +57,8 @@ from .service_helpers import (
 from .store import DEFAULT_VENUE, ConflictError, Store
 from .study import sweep
 
+__all__ = ["OpsError", "OpsService", "POINTS", "VENUE_FIELDS"]
+
 # Backward-compatible internal aliases retained for existing callers/tests.
 _at_minute = at_minute
 _closing_time = closing_time
